@@ -1,0 +1,12 @@
+# Copier vers .dev.vars. Générer chaque clé séparément avec openssl rand -hex 32.
+SESSION_SECRET=
+TOKEN_SECRET=
+ADMIN_KEY=
+MANAGER_KEY=
+# En dev Vite, l’origine doit correspondre à l’URL affichée dans le navigateur.
+APP_ORIGIN=http://localhost:5173
+GMAIL_CLIENT_ID=
+GMAIL_CLIENT_SECRET=
+GMAIL_TEST_RECIPIENT=
+ENABLE_FR_REGISTRY=0
+SOURCE_HOSTS=

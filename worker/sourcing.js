@@ -1,0 +1,327 @@
+import {AppError,audit,lease,q,reserve,row,rows,run} from './db.js';
+import {afterDays,day,domain,list,makeQueries,normalize,now,supplierInput,text,url,uuid} from './domain.js';
+
+export const REGISTRY = 'https://recherche-entreprises.api.gouv.fr/search';
+export const SOURCE_LIMIT = 24;
+const AGENT = 'MuezzaSourcing';
+
+export function approvedSource(env,sourceUrl) {
+  const clean=url(sourceUrl);
+  if (!clean) return '';
+  const host=new URL(clean).hostname;
+  if (!/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/.test(host) ||
+      /\.(?:local|internal|localhost|test|invalid)$/.test(host)) return '';
+  const allow=new Set(list(env.SOURCE_HOSTS).map(s=>s.toLowerCase()));
+  if (env.ENABLE_FR_REGISTRY==='1') allow.add(new URL(REGISTRY).hostname);
+  return allow.has(host)?clean:'';
+}
+
+export function evidenceText(raw) {
+  return String(raw??'').replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi,' ')
+    .replace(/<[^>]*>/g,' ').replace(/&(?:amp|nbsp|quot|apos|lt|gt|#39);/g,s=>({
+      '&amp;':'&','&nbsp;':' ','&quot;':'"','&apos;':"'",'&#39;':"'",'&lt;':'<','&gt;':'>',
+    })[s]).replace(/\s+/g,' ').trim();
+}
+
+export function robotRules(contents,path) {
+  const groups=[];
+  let group={agents:[],rules:[],delay:0};
+  for (const raw of contents.split(/\r?\n/).slice(0,2000)) {
+    const [tag,...rest]=raw.split('#')[0].split(':');
+    const value=rest.join(':').trim();
+    switch(tag.trim().toLowerCase()) {
+      case 'user-agent':
+        if (group.rules.length||group.delay) {groups.push(group);group={agents:[],rules:[],delay:0};}
+        group.agents.push(value.toLowerCase());
+        break;
+      case 'allow': case 'disallow':
+        if(value) group.rules.push([tag.trim().toLowerCase(),value]);
+        break;
+      case 'crawl-delay': group.delay=Math.max(group.delay,Number(value)||0);break;
+    }
+  }
+  groups.push(group);
+  const own=groups.filter(g=>g.agents.includes(AGENT.toLowerCase()));
+  const selected=own.length?own:groups.filter(g=>g.agents.includes('*'));
+  const rules=selected.flatMap(g=>g.rules).filter(([,pattern])=>{
+    const end=pattern.endsWith('$');
+    const string=end?pattern.slice(0,-1):pattern;
+    if(string.length>300||string.split('*').length>5) return true;
+    const regex=string.split('*').map(p=>p.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('.*');
+    return new RegExp('^'+regex+(end?'$':'')).test(path);
+  }).sort((a,b)=>b[1].length-a[1].length||a[0].localeCompare(b[0]));
+  return {allowed:rules[0]?.[0]!=='disallow',delay:Math.max(0,...selected.map(g=>g.delay))};
+}
+
+async function bodyLimit(response,limit) {
+  const reader=response.body?.getReader();
+  if (!reader) return '';
+  let size=0, contents='';
+  const decode=new TextDecoder();
+  for (;;) {
+    const {value,done}=await reader.read();
+    if (done) return contents+decode.decode();
+    size+=value.byteLength;
+    if(size>limit) {await reader.cancel();throw new Error('Document source trop volumineux');}
+    contents+=decode.decode(value,{stream:true});
+  }
+}
+
+async function sourceRequest(env,target,etag) {
+  if (!approvedSource(env,target)) throw new Error('Domaine absent de la liste SOURCE_HOSTS');
+  if (!await reserve(env,'source',SOURCE_LIMIT)) throw new Error('Quota sources atteint');
+  const headers={'User-Agent':AGENT+'/1.0','Accept':'application/json, application/xml, text/html, text/plain'};
+  if(etag) headers['If-None-Match']=etag;
+  return fetch(target,{redirect:'manual',headers,signal:AbortSignal.timeout(6000)});
+}
+
+function httpError(response) {
+  const error=new Error('Source HTTP '+response.status);
+  const retry=response.headers.get('retry-after');
+  const seconds=/^\d+$/.test(retry??'')?Number(retry):0;
+  error.retryAt=seconds?new Date(Date.now()+Math.min(seconds,604800)*1000).toISOString():
+    (retry&&Number.isFinite(Date.parse(retry))?new Date(retry).toISOString():undefined);
+  return error;
+}
+
+function relativeLink(value,base) {
+  try { return url(new URL(value,base).href); } catch { return ''; }
+}
+
+export function extractSource(kind,raw,base,brands) {
+  if (kind==='registry') {
+    const data=JSON.parse(raw);
+    return (data.results??[]).slice(0,4).flatMap(entry=>{
+      const activities = [entry.activite_principale,...(entry.siege?.liste_enseignes??[])].join(' ');
+      if (!entry.siren || !/^(46\.45|46\.46|20\.42)/.test(activities)) return [];
+      const official='https://annuaire-entreprises.data.gouv.fr/entreprise/'+encodeURIComponent(entry.siren);
+      return [{url:official,title:entry.nom_complet,excerpt:'Registre public — activité '+entry.activite_principale,
+        supplier:{name:entry.nom_complet,legal_name:entry.nom_raison_sociale??entry.nom_complet,
+          country:'FR',category:activities.startsWith('20.42')?'Fabricant':
+            activities.startsWith('46.46')?'Pharmacie / parapharmacie':'Grossiste',registry:entry.siren,
+          details:{city:entry.siege?.libelle_commune,address:entry.siege?.adresse}}}];
+    });
+  }
+  if (kind==='directory') {
+    const data=JSON.parse(raw);
+    if(!Array.isArray(data.suppliers)) throw new Error('Flux JSON attendu avec suppliers[]');
+    return data.suppliers.slice(0,4).flatMap(entry=>{
+      const website=url(entry.website), title=text(entry.name,200);
+      if(!website||!title) return [];
+      // A third-party directory is a lead. Its emails require human verification.
+      return [{url:website,title,excerpt:text(entry.description,500),supplier:{...entry,
+        website, status:'À vérifier',published:0,favorite:0},products:Array.isArray(entry.products)?entry.products.slice(0,2):[]}];
+    });
+  }
+  if (kind==='rss'||kind==='sitemap') {
+    const entries=kind==='sitemap'?[...raw.matchAll(/<loc[^>]*>([\s\S]*?)<\/loc>/gi)]:
+      [...raw.matchAll(/<(?:item|entry)\b[^>]*>([\s\S]*?)<\/(?:item|entry)>/gi)];
+    return entries.slice(0,10).flatMap(([,part])=>{
+      const value=kind==='sitemap'?part:(part.match(/<link[^>]*>([^<]+)<\/link>/i)?.[1]??
+        part.match(/<link\b[^>]*href=["']([^"']+)["']/i)?.[1]);
+      const link=value?relativeLink(evidenceText(value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1')),base):'';
+      return link?[{url:link,title:text(evidenceText(part.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1])||link,220),excerpt:''}]:[];
+    });
+  }
+  const doc=evidenceText(raw);
+  const title=text(evidenceText(raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]),200);
+  const found=brands.filter(b=>normalize(doc).includes(normalize(b.name))).map(b=>b.name);
+  const leads=[...raw.matchAll(/<a\b[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)]
+    .slice(0,60).flatMap(([,href,label])=>{
+      const link=relativeLink(href,base), name=text(evidenceText(label),200);
+      return link&&link!==base&&name.length>2 && /distribut|grossist|wholesale|exposant|stock|supplier|marque|brand|recommand/i.test(name)
+        ?[{url:link,title:name,excerpt:'Lien publié sur '+new URL(base).hostname}]:[];
+    });
+  const result=title?[{url:base,title,excerpt:text([found.join(', '),doc].filter(Boolean).join(' — '),500)}]:[];
+  const products=[];
+  for (const match of [...raw.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)].slice(0,5)) {
+    let entry;
+    try {entry=JSON.parse(match[1]);} catch {continue;}
+    const nodes=Array.isArray(entry)?entry:entry?.['@graph']??[entry];
+    if(!Array.isArray(nodes)) continue;
+    for (const company of nodes.slice(0,10)) {
+      if (!company||typeof company!=='object') continue;
+      const types=[company['@type']].flat();
+      if(types.includes('Product')&&company.name&&products.length<8) {
+        const brand=typeof company.brand==='string'?company.brand:company.brand?.name;
+        products.push({name:company.name,brand,reference:company.sku,
+          ean:company.gtin13||company.gtin14||company.gtin,category:company.category});
+      }
+      if (!['Organization','LocalBusiness','WholesaleStore'].some(kind=>types.includes(kind))
+        ||!company.name||result[0]?.supplier||
+        !(/grossist|wholesale|distribut|stocklot|destock|ingrosso|großhandel|mayorista/i.test(doc))) continue;
+      const website=relativeLink(company.url||base,base);
+      if (!website||domain(website)!==domain(base)) continue;
+      const contact=text(company.email,254).replace(/^mailto:/i,'');
+      const published=contact&&raw.toLowerCase().includes('mailto:'+contact.toLowerCase());
+      result[0]={url:base,title:company.name,excerpt:text(doc,500),supplier:{
+        name:company.name,legal_name:company.legalName,website,
+        country:typeof company.address?.addressCountry==='string'?company.address.addressCountry:'',
+        brands:found.join(', '),category:'Grossiste',email:published?contact:'',published,
+        details:{contactEvidence:published?base:'',city:company.address?.addressLocality,address:company.address?.streetAddress,
+          phone:company.telephone,vat:company.vatID},
+      }};
+    }
+  }
+  if(result[0]&&products.length) result[0].products=products;
+  return [...result,...leads.slice(0,6)];
+}
+
+const supplierFields = ['name','legal_name','legal_key','website','domain','country','category','email','registry',
+  'brands','status','favorite','published','details','score','confidence','risk','reasons'];
+const values = s=>supplierFields.map(k=>['details','reasons'].includes(k)?JSON.stringify(s[k]):s[k]);
+
+export async function saveSupplier(env,input,brands,id,allowMatch=false) {
+  const s=supplierInput(input,brands);
+  if (!s.name) throw new AppError(400,'Nom du fournisseur requis');
+  if(id) {
+    const changed=await run(env,`UPDATE suppliers SET ${supplierFields.map(k=>k+'=?').join(',')},updated_at=? WHERE id=?`,...values(s),now(),id)
+      .catch(error=>{if(/UNIQUE/i.test(error.message)) throw new AppError(409,'Identifiant déjà associé à un fournisseur'); throw error;});
+    if(!changed.meta.changes) throw new AppError(404,'Fournisseur introuvable');
+    return {id,created:false};
+  }
+  const inserted=uuid(), at=now();
+  const created=await run(env,`INSERT INTO suppliers(id,${supplierFields.join(',')},created_at,updated_at)
+    VALUES (${Array(supplierFields.length+3).fill('?').join(',')}) ON CONFLICT DO NOTHING`,inserted,...values(s),at,at);
+  if(created.meta.changes) return {id:inserted,created:true};
+  if (!allowMatch) throw new AppError(409,'Ce fournisseur existe déjà');
+  const matches=await rows(env,`SELECT id FROM suppliers WHERE (domain=? AND domain<>'') OR (email=? AND email<>'')
+    OR (country=? AND registry=? AND registry<>'') OR (country=? AND legal_key=? AND legal_key<>'') LIMIT 2`,
+    s.domain,s.email,s.country,s.registry,s.country,s.legal_key);
+  if(matches.length!==1) throw new AppError(409,'Plusieurs fiches correspondent à ces identifiants');
+  return {id:matches[0].id,created:false};
+}
+
+async function chooseQuery(env,source,settings,brands) {
+  const history=await rows(env,'SELECT query,country,hits,error FROM search_queries WHERE source_id=? ORDER BY attempted_at DESC LIMIT 1500',source.id);
+  const used=new Set(history.filter(r=>!r.error).map(r=>normalize(r.query)+'|'+r.country));
+  const stats=new Map();
+  for(const entry of history){
+    if(entry.error) continue;
+    const past=stats.get(entry.country)||{hits:0,attempts:0};
+    stats.set(entry.country,{hits:past.hits+entry.hits,attempts:past.attempts+1});
+  }
+  const registry=source.kind==='registry';
+  const countries=registry?['FR']:list(settings.countries);
+  let terms=makeQueries(brands,countries,settings.focus);
+  if(registry) {
+    terms=terms.map(item=>({...item,
+      query:item.query.replace(/grossiste cosmétique|déstockage beauté|produits accueil hôtel|parapharmacie/i,'').trim()||'cosmetique'}));
+  }
+  const exploration=source.attempts%4===3;
+  const rank=item=>{
+    const past=stats.get(item.country)||{hits:0,attempts:0};
+    return item.rank-(exploration?Math.max(0,8-past.attempts)*5:Math.min(10,4*past.hits/(past.attempts+2)));
+  };
+  if(registry&&exploration) terms.unshift(...['beauté','dermocosmétique','parfumerie','hygiène','cosmetique hotelier'].map(query=>
+    ({query,country:'FR',language:'fr',rank:19})));
+  return terms.sort((a,b)=>rank(a)-rank(b)).find(r=>!used.has(normalize(r.query)+'|'+r.country));
+}
+
+export async function search(env,{manual=false,slot,actor='cron'}={}) {
+  const id=slot||uuid();
+  return lease(env,'sourcing',90,async()=>{
+    const settings=await row(env,'SELECT * FROM settings WHERE id=1');
+    if(settings.automation_paused) throw new AppError(409,'Automatisations suspendues');
+    if (!manual&&(await row(env,'SELECT id FROM agent_runs WHERE id=?',id))) return null;
+    const started=now();
+    if (settings.countries.split(',').includes('FR') && env.ENABLE_FR_REGISTRY==='1') {
+      await run(env,`INSERT OR IGNORE INTO search_strategies(id,name,kind,url,permission)
+        VALUES ('fr-registry','Annuaire des Entreprises','registry',?,'API publique — données ouvertes')`,REGISTRY);
+    }
+    const brands=await rows(env,'SELECT * FROM brands WHERE active=1 ORDER BY priority,name LIMIT 100');
+    const sources=await rows(env,`SELECT * FROM search_strategies WHERE active=1 AND
+      (cooldown_until IS NULL OR cooldown_until<=?) AND (last_at IS NULL OR last_at<=?)
+      ORDER BY (attempts=0) DESC, CASE WHEN ? THEN coalesce(last_at,'') END ASC,
+      (hits+1.0)/(attempts+2.0) DESC, coalesce(last_at,'') ASC LIMIT 12`,
+      started,new Date(Date.now()-30*60000).toISOString(),Number(Date.now()/86400000|0)%3===0?1:0);
+    await env.DB.batch([
+      q(env,"UPDATE agent_runs SET state='Interrompu',finished_at=? WHERE state='En cours' AND started_at<?",
+        started,new Date(Date.now()-120000).toISOString()),
+      q(env,'INSERT INTO agent_runs(id,kind,state,started_at) VALUES (?,?,?,?)',id,manual?'Manuel':'Planifié','En cours',started),
+    ]);
+    let found=0, errors=0, requests=0;
+    const messages=[];
+    const prior=(await row(env,"SELECT count FROM quota_usage WHERE day=? AND unit='source'",day()))?.count??0;
+    for (const source of sources) {
+      if(requests>=1||prior+requests*2>=SOURCE_LIMIT) break;
+      if(!approvedSource(env,source.url)|| (source.kind==='registry'&&!list(settings.countries).includes('FR'))) continue;
+      const target=new URL(source.url);
+      const searchable=source.kind==='directory'&&target.searchParams.get('muezza_search')==='1';
+      target.searchParams.delete('muezza_search');
+      const query=source.kind==='registry'||searchable?await chooseQuery(env,source,settings,brands):
+        {query:source.url,country:'',language:''};
+      if(!query) continue;
+      if(searchable) {
+        target.searchParams.set('q',query.query);target.searchParams.set('country',query.country);
+        target.searchParams.set('language',query.language);
+      }
+      if(source.kind==='registry') {
+        target.searchParams.set('q',query.query);target.searchParams.set('per_page','4');
+        target.searchParams.set('etat_administratif','A');
+        target.searchParams.set('activite_principale','46.45Z,46.46Z,20.42Z');
+      }
+      requests++;
+      let hits=0, error=null, cooldown=afterDays(started,1), etag=source.etag;
+      try {
+        if(source.kind!=='registry'){
+          const robots=await sourceRequest(env,target.origin+'/robots.txt');
+          if (robots.ok) {
+            const rules=robotRules(await bodyLimit(robots,24000),target.pathname+target.search);
+            if(!rules.allowed) throw new Error('Chemin interdit par robots.txt');
+            if(rules.delay>86400) throw new Error('Délai robots.txt incompatible avec la fréquence');
+            if(rules.delay>0) {
+              // No immediate second request to an origin advertising a crawl delay.
+              throw new Error('Délai robots.txt détecté — utiliser une API autorisée ou un import');
+            }
+          } else if (robots.status!==404&&robots.status!==410) throw httpError(robots);
+        }
+        const response=await sourceRequest(env,target.href,source.kind==='registry'||searchable?null:etag);
+        if(response.status!==304){
+          if(!response.ok) throw httpError(response);
+          const extracted=extractSource(source.kind,await bodyLimit(response,96000),source.url,brands);
+          for (const entry of extracted) {
+            const checked=now();
+            let supplier=null;
+            if(entry.supplier) {
+              supplier=await saveSupplier(env,entry.supplier,brands,null,true);
+              if(supplier.created) found++;
+              await run(env,`INSERT INTO supplier_sources VALUES (?,?,?,?)
+                ON CONFLICT(supplier_id,url) DO UPDATE SET checked_at=excluded.checked_at,excerpt=excluded.excerpt`,
+                supplier.id,entry.url,checked,text(entry.excerpt,500));
+            }
+            for(const item of entry.products??[]) {
+              const name=text(item?.name,200);
+              if(!name) continue;
+              await run(env,`INSERT INTO products VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_url,name,brand,reference)
+                DO UPDATE SET observed_at=excluded.observed_at,ean=excluded.ean,category=excluded.category`,
+                uuid(),name,text(item.brand,120),text(item.reference,90),text(item.ean,26),text(item.category,100),entry.url,checked);
+            }
+            await run(env,`INSERT INTO search_results (id,url,title,excerpt,supplier_id,source_id,created_at) VALUES (?,?,?,?,?,?,?)
+              ON CONFLICT(url) DO UPDATE SET supplier_id=coalesce(excluded.supplier_id,search_results.supplier_id)`,
+              uuid(),entry.url,text(entry.title,220)||entry.url,text(entry.excerpt,500),supplier?.id??null,source.id,checked);
+            hits++;
+          }
+          etag=response.headers.get('etag');
+        }
+        if(source.kind==='registry'||searchable) cooldown=new Date(Date.now()+30*60000).toISOString();
+      } catch(cause) {
+        errors++;error=text(cause.message,180)||'Échec réseau';cooldown=cause.retryAt??cooldown;
+      }
+      messages.push(source.name+' : '+(error||hits+' piste(s)'));
+      const recorded=now();
+      await env.DB.batch([
+        q(env,`INSERT INTO search_queries VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_id,query,country)
+          DO UPDATE SET attempted_at=excluded.attempted_at,hits=excluded.hits,error=excluded.error`,
+          uuid(),source.id,query.query,query.country,query.language,recorded,hits,error),
+        q(env,`UPDATE search_strategies SET attempts=attempts+1,hits=hits+?,last_at=?,last_error=?,
+          cooldown_until=?,etag=? WHERE id=?`,hits,recorded,error,cooldown,etag,source.id),
+      ]);
+    }
+    const detail=messages.join(' · ') || (prior>=SOURCE_LIMIT?'Quota de recherche atteint':'Aucune source autorisée prête pour ce cycle');
+    const state=requests?(errors?'Erreur':'Terminé'):'Reporté';
+    await run(env,'UPDATE agent_runs SET state=?,finished_at=?,detail=?,found=? WHERE id=?',state,now(),detail,found,id);
+    if(manual) await audit(env,actor,'sourcing.run',id);
+    return {id,state,detail,found};
+  });
+}

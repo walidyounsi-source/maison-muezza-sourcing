@@ -1,0 +1,3 @@
+/* System font fallbacks remain available when local web fonts cannot load. */
+@font-face{font-family:'Muezza Sans';src:url('/fonts/inter.woff2') format('woff2');font-style:normal;font-weight:100 900;font-display:swap}
+@font-face{font-family:'Muezza Serif';src:url('/fonts/playfair.woff2') format('woff2');font-style:normal;font-weight:400 900;font-display:swap}

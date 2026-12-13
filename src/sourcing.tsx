@@ -1,0 +1,137 @@
+import { useState } from 'react';
+import { ArrowRight, BookOpen, Globe2, Pause, Play, Plus, Radar, Search, Sparkles } from 'lucide-react';
+import { demo, demoSuppliers } from './demo';
+import {api,Area,Badge,country,type Data,Empty,Feedback,Field,Filter,Form,formatDate,LinkOut,Loading,Modal,PageHead,Section,Select,statusTone,useAction,useData} from './ui';
+
+export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boolean;navigate:(p:string)=>void}){
+  const r=useData('/sourcing',!isDemo), a=useAction();
+  const [dialog,setDialog]=useState(''),[tab,setTab]=useState('Sources'),[sourceLead,setSourceLead]=useState<Data|null>(null);
+  const data=isDemo?{sources:[],leads:[],queries:[],runs:demo.runs,planned:[],registry:false}:r.data;
+  if(!data)return r.error?<Feedback error={r.error}/>:<Loading/>;
+  return <>
+    <PageHead title="Sourcing" subtitle="Suivez les cycles, explorez de nouvelles sources et qualifiez les pistes." actions={<>
+      <button className="btn" onClick={()=>navigate('/parametres')}>Instructions</button>
+      <button className="btn primary" disabled={isDemo||a.busy} onClick={()=>void a.act(async()=>{
+        const result=await api('/sourcing/run','POST',{});r.refresh();
+        if(!result)throw new Error('Un cycle est déjà en cours.');
+        if(result.state==='Erreur')throw new Error(result.detail);
+      },'Cycle enregistré dans le journal.')}><Play size={16}/> Lancer une recherche</button>
+    </>}/>
+    <Feedback error={r.error||a.error} notice={a.notice}/>
+    <div className="tabs">{['Sources','Pistes','Requêtes','Journal'].map(v=><button key={v} onClick={()=>setTab(v)} className={v===tab?'active':''}>{v}</button>)}</div>
+    {tab==='Sources'&&<Section title="Sources autorisées" action={<button className="btn" disabled={isDemo||!isAdmin} onClick={()=>{setSourceLead(null);setDialog('source');}}><Plus size={16}/> Source</button>}>
+      {data.sources.length?<div className="stack padded">{data.sources.map((s:Data)=>
+        <div key={s.id} className="record row"><span><strong>{s.name}</strong><small>{s.kind} · {s.hits} pistes · {formatDate(s.last_at,true)}</small>
+          <LinkOut href={s.url}>{s.url}</LinkOut><small>{s.permission}</small>{s.last_error&&<small>{s.last_error}</small>}</span>
+          <button className="btn" onClick={()=>void a.act(async()=>{await api('/sourcing/source','PATCH',{id:s.id,active:!s.active});r.refresh();})} disabled={!isAdmin||a.busy}>
+            {s.active?<Pause size={15}/>:<Play size={15}/>} {s.active?'Suspendre':'Activer'}</button>
+        </div>)}</div>:<Empty icon={<Globe2 size={22}/>}>{data.registry?'L’Annuaire des Entreprises apparaît après le premier cycle.':'Aucune source automatique autorisée. Activez le registre français ou ajoutez un domaine autorisé.'}</Empty>}
+    </Section>}
+    {tab==='Pistes'&&<Section title="Pistes de recherche" action={<button className="btn" disabled={isDemo} onClick={()=>setDialog('lead')}><Plus size={16}/> Piste</button>}>
+      {data.leads.length?<div className="stack padded">{data.leads.map((lead:Data)=>
+        <div className="record row" key={lead.id}><span><LinkOut href={lead.url}>{lead.title}</LinkOut><small>{lead.excerpt}</small><Badge>{lead.state}</Badge></span>
+          <div className="page-actions">
+            <button className="btn" onClick={()=>void a.act(async()=>{
+              const result=await api('/sourcing/lead','PATCH',{id:lead.id,action:'supplier'});navigate('/fournisseurs/'+result.id);
+            })}><ArrowRight size={15}/> Ouvrir la fiche</button>
+            {isAdmin&&lead.state==='À explorer'&&<button className="btn" onClick={()=>{setSourceLead(lead);setDialog('source');}}>Autoriser la source</button>}
+            {lead.state==='À explorer'&&<button className="btn" onClick={()=>void a.act(async()=>{await api('/sourcing/lead','PATCH',{id:lead.id,action:'ignore'});r.refresh();})}>Écarter</button>}
+          </div></div>)}</div>:<Empty icon={<Radar size={22}/>}>Ajoutez une URL professionnelle ou une recommandation fournisseur.</Empty>}
+    </Section>}
+    {tab==='Requêtes'&&<div className="split">
+      <Section title="Recherches exécutées">{data.queries.length?<div className="stack padded">{data.queries.map((q:Data)=>
+        <div className="record" key={q.id}><strong>{q.query}</strong><small>{q.language||'Source directe'} · {q.hits} piste(s) · {formatDate(q.attempted_at,true)}</small><small>{q.error}</small></div>)}</div>:<Empty>Aucune requête exécutée.</Empty>}</Section>
+      <Section title="Requêtes proposées"><p className="muted padded">Les requêtes internationales sont des pistes à utiliser sur des sources qui autorisent l’automatisation.</p>
+        <div className="stack padded">{data.planned.map((q:Data,i:number)=><div className="record" key={i}><strong>{q.query}</strong><small>{country(q.country)} · {q.language}</small></div>)}</div></Section>
+    </div>}
+    {tab==='Journal'&&<Section title="Journal des cycles">{data.runs.length?<div className="stack padded">{data.runs.map((r:Data)=>
+      <div className="record row" key={r.id}><span><strong>{r.kind} · {formatDate(r.started_at,true)}</strong><small>{r.detail} · {r.found} nouveau(x)</small></span><Badge tone={statusTone(r.state)}>{r.state}</Badge></div>)}</div>:<Empty>Aucun cycle enregistré.</Empty>}</Section>}
+    {dialog&&<Modal title={dialog==='source'?'Ajouter une source autorisée':'Ajouter une piste de recherche'} close={()=>setDialog('')}>
+      <Feedback error={a.error}/>
+      <Form busy={a.busy} onSubmit={form=>void a.act(async()=>{await api('/sourcing/'+dialog,'POST',Object.fromEntries(form));setDialog('');r.refresh();},'Enregistré.')}>
+        <Field label="Intitulé" name={dialog==='source'?'name':'title'} value={dialog==='source'?sourceLead?.title:undefined} required/>
+        <Field label="Adresse HTTPS" name="url" value={dialog==='source'?sourceLead?.url:undefined} type="url" required/>
+        {dialog==='source'?<>
+          <Select label="Connecteur" name="kind"><option value="html">Page HTML</option><option value="rss">RSS ou Atom</option><option value="sitemap">Sitemap</option><option value="directory">Flux JSON fournisseurs</option></Select>
+          <Field label="Conditions vérifiées ou autorisation de la source" name="permission" required/>
+        </>:<Area label="Contexte ou recommandation" name="excerpt"/>}
+      </Form>
+    </Modal>}
+  </>;
+}
+
+export function Brands({isDemo}:{isDemo:boolean}){
+  const r=useData<Data[]>('/brands',!isDemo),prods=useData<Data[]>('/brands/products',!isDemo),a=useAction();
+  const [query,setQuery]=useState(''),[editing,setEditing]=useState<Data|null>(null);
+  const items=isDemo?['Nuxe','Caudalie','Garancia','Filorga',"L’Oréal Paris"].map((name,i)=>({name,id:name,active:1,priority:i===0?1:i===4?3:2,ranges:'',evidence:''})):r.data;
+  return <>
+    <PageHead title="Marques et produits" subtitle="Gérez les priorités, gammes et formats suivis par le robot." actions={<button className="btn primary" disabled={isDemo} onClick={()=>setEditing({priority:4,active:1})}><Plus size={16}/> Ajouter une marque</button>}/>
+    <Feedback error={a.error||r.error}/>
+    <div className="toolbar"><Filter value={query} change={setQuery} placeholder="Rechercher une marque"/></div>
+    {!items?<Loading/>:<div className="panel table-wrap"><table><thead><tr><th>Marque</th><th>Priorité</th><th>Gammes et formats</th><th>Suivi</th><th/></tr></thead>
+      <tbody>{items.filter(i=>i.name.toLowerCase().includes(query.toLowerCase())).map(i=><tr key={i.id}>
+        <td><strong>{i.name}</strong>{i.evidence&&<small><LinkOut href={i.evidence}>Source officielle</LinkOut></small>}</td><td><Badge tone={i.priority===1?'gold':'neutral'}>{i.priority===1&&<Sparkles size={12}/>} Priorité {i.priority}</Badge></td>
+        <td className="brand-ranges">{i.ranges||'Toutes les gammes'}</td><td><Badge tone={i.active?'green':'neutral'}>{i.active?'Active':'Suspendue'}</Badge></td>
+        <td><button className="btn" disabled={isDemo} onClick={()=>setEditing(i)}>Modifier</button></td>
+      </tr>)}</tbody></table></div>}
+    <div className="spaced"><Section title="Produits découverts">
+      {prods.data?.length?<div className="table-wrap"><table><thead><tr><th>Produit</th><th>Marque</th><th>Référence ou EAN</th><th>Source</th></tr></thead>
+        <tbody>{prods.data.filter(p=>[p.name,p.brand,p.reference,p.ean].join(' ').toLowerCase().includes(query.toLowerCase())).map(p=>
+          <tr key={p.id}><td><strong>{p.name}</strong><small>{p.category}</small></td>
+          <td>{p.brand||'—'} {p.brand&&!p.tracked&&<button className="btn" onClick={()=>setEditing({name:p.brand,evidence:p.source_url,priority:4,active:1})}>Suivre</button>}</td>
+          <td>{p.reference||p.ean||'—'}</td><td><LinkOut href={p.source_url}>Voir la source</LinkOut></td></tr>)}</tbody></table></div>:<Empty>Aucun produit structuré détecté dans les sources consultées.</Empty>}
+    </Section></div>
+    {editing&&<Modal title={editing.id?'Modifier '+editing.name:'Ajouter une marque'} close={()=>setEditing(null)}>
+      <Feedback error={a.error}/><Form busy={a.busy} onSubmit={form=>void a.act(async()=>{
+        await api('/brands','POST',{...Object.fromEntries(form),id:editing.id,active:form.has('active')});r.refresh();prods.refresh();setEditing(null);
+      })}>
+        <Field label="Marque" name="name" value={editing.name} required/>
+        <Field label="Priorité (1 = maximale)" name="priority" type="number" value={editing.priority} min={1} max={4} required/>
+        <Area label="Gammes (séparées par des virgules)" name="ranges" value={editing.ranges}/>
+        <Field label="Source officielle HTTPS" name="evidence" value={editing.evidence} type="url"/>
+        <label className="checkbox"><input type="checkbox" name="active" defaultChecked={Boolean(editing.active)}/> Inclure dans les recherches</label>
+        {editing.id&&<button type="button" className="btn danger" onClick={()=>void a.act(async()=>{
+          await api('/brands','DELETE',{id:editing.id});r.refresh();setEditing(null);
+        })}>Supprimer la marque</button>}
+      </Form>
+    </Modal>}
+  </>;
+}
+
+export function Reports({isDemo}:{isDemo:boolean}){
+  const r=useData<Data[]>('/reports',!isDemo),a=useAction();
+  const [period,setPeriod]=useState('all');
+  const data=isDemo?[]:r.data;
+  return <>
+    <PageHead title="Rapports" subtitle="Retrouvez les résultats quotidiens et hebdomadaires de votre sourcing." actions={<button className="btn primary" disabled={isDemo||a.busy} onClick={()=>void a.act(async()=>{
+      await api('/reports/run','POST',{});r.refresh();
+    },'Rapport enregistré.')}><BookOpen size={16}/> Générer le rapport</button>}/>
+    <Feedback error={r.error||a.error} notice={a.notice}/>
+    <div className="tabs">{[['all','Tous'],['daily','Quotidiens'],['weekly','Hebdomadaires']].map(([value,label])=>
+      <button key={value} onClick={()=>setPeriod(value)} className={period===value?'active':''}>{label}</button>)}</div>
+    {!data?<Loading/>:data.filter(item=>period==='all'||item.period===period).length===0?<div className="panel"><Empty icon={<BookOpen size={20}/>}>Aucun rapport dans cette vue.</Empty></div>:
+      <div className="stack">{data.filter(item=>period==='all'||item.period===period).map(item=><Section key={item.id} title={item.period==='daily'?'Rapport quotidien':'Rapport hebdomadaire'} action={<Badge>{formatDate(item.created_at)}</Badge>}>
+        <div className="action-list">{Object.entries({Requêtes:item.payload.metrics.queries,Nouveaux:item.payload.metrics.period,
+          'E-mails envoyés':item.payload.metrics.sent_period,'Fournisseurs contactés':item.payload.metrics.contacted_period,
+          Réponses:item.payload.metrics.replied_period,Relances:item.payload.metrics.followups,
+          Documents:item.payload.metrics.documents_period,Erreurs:item.payload.metrics.errors}).map(([label,value])=><div key={label}><span>{label}</span><strong>{String(value)}</strong></div>)}</div>
+        <div className="stack padded"><p>{item.payload.recommendation}</p>
+          {item.payload.leads.map((lead:Data)=><LinkOut key={lead.url} href={lead.url}>{lead.title}</LinkOut>)}
+          {item.payload.gems.map((gem:Data,i:number)=><span key={i}>{gem.title} · {gem.confirmed?'Offre confirmée':'Piste'}</span>)}
+          {item.payload.quota.map((entry:Data)=><small key={entry.unit}>{entry.unit} · {item.payload.limits[entry.unit]-entry.count} restants</small>)}
+          {item.payload.runs.filter((run:Data)=>run.state==='Erreur').map((run:Data,i:number)=><small key={i}>{run.detail}</small>)}
+        </div>
+      </Section>)}</div>}
+  </>;
+}
+
+export function GlobalSearch({isDemo,navigate,close}:{isDemo:boolean;navigate:(p:string)=>void;close:()=>void}){
+  const [query,setQuery]=useState('');
+  const r=useData<Data[]>('/suppliers?q='+encodeURIComponent(query),!isDemo&&query.length>=2);
+  const items=isDemo?demoSuppliers.filter(s=>s.name.toLowerCase().includes(query.toLowerCase())):r.data??[];
+  return <Modal title="Rechercher dans le CRM" close={close}><Filter value={query} change={setQuery} placeholder="Nom, domaine, e-mail ou marque"/>
+    <Feedback error={r.error}/>
+    {query.length<2?<Empty icon={<Search size={20}/>}>Saisissez au moins deux caractères.</Empty>:
+      items.length?<div className="stack">{items.slice(0,8).map(s=><button key={s.id} className="record row" onClick={()=>{close();navigate('/fournisseurs/'+s.id);}}><strong>{s.name}</strong><ArrowRight size={15}/></button>)}</div>:<Empty>Aucun fournisseur trouvé.</Empty>}
+  </Modal>;
+}
