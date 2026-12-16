@@ -3,6 +3,31 @@ import { ArrowRight, BookOpen, Globe2, Pause, Play, Plus, Radar, Search, Sparkle
 import { demo, demoSuppliers } from './demo';
 import {api,Area,Badge,country,type Data,Empty,Feedback,Field,Filter,Form,formatDate,LinkOut,Loading,Modal,PageHead,Section,Select,statusTone,useAction,useData} from './ui';
 
+function Evidence({navigate}:{navigate:(path:string)=>void}){
+  const [offset,setOffset]=useState(0),[filter,setFilter]=useState('');
+  const r=useData<Data[]>('/sourcing/evidence?offset='+offset+'&q='+encodeURIComponent(filter));
+  return <Section title="Sources et suivi des fournisseurs">
+    <div className="stack padded">
+      <Filter value={filter} change={v=>{setFilter(v);setOffset(0);}} placeholder="Nom, déstockage, site ou code pays (FR, NL…)"/>
+      <Feedback error={r.error}/>
+      {!r.data&&!r.error&&<Loading/>}
+      {r.data?.length===0&&<Empty>Aucune source correspondante.</Empty>}
+      {r.data?.slice(0,20).map(item=><div key={item.supplier_id+item.url} className="record row">
+        <span><strong>{item.name} · {country(item.country)}</strong>
+          <small>{item.category} · {item.status} · Source enregistrée le {formatDate(item.checked_at)}</small>
+          <LinkOut href={item.url}>{new URL(item.url).hostname}</LinkOut>
+          <small>{item.last_sent?'Dernier envoi le '+formatDate(item.last_sent,true):item.published?'Adresse publiée':item.contact_search==='missing'?'Adresse introuvable':item.contact_search==='pending'?'Recherche d’adresse demandée':item.contact_search==='manual'?'Fiche seule':'En qualification'}
+          {item.last_reply?' · Réponse le '+formatDate(item.last_reply,true):''}</small>
+        </span>
+        <button className="btn" onClick={()=>navigate('/fournisseurs/'+item.supplier_id)}>Voir la fiche</button>
+      </div>)}
+      <div className="page-actions">
+        {offset>0&&<button className="btn" onClick={()=>setOffset(offset-20)}>Précédent</button>}
+        {(r.data?.length||0)>20&&<button className="btn" onClick={()=>setOffset(offset+20)}>Suivant</button>}
+      </div>
+    </div>
+  </Section>;
+}
 const commercialSources=[
   {name:'Destockplus · Cosmétique et beauté',url:'https://www.destockplus.com/acheter/Cosmetique-Beaute-1-10.html',description:'Lots, surplus, anciennes gammes et fins de série en France.'},
   {name:'Ankorstore',url:'https://www.ankorstore.com/',description:'Marques et grossistes B2B. Certaines offres nécessitent un compte professionnel.'},
@@ -14,20 +39,21 @@ const commercialSources=[
 ];
 
 export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boolean;navigate:(p:string)=>void}){
-  const r=useData('/sourcing',!isDemo), a=useAction();
+  const r=useData('/sourcing',!isDemo,30000), a=useAction();
   const [dialog,setDialog]=useState(''),[tab,setTab]=useState('Sources'),[sourceLead,setSourceLead]=useState<Data|null>(null);
   const data=isDemo?{sources:[],leads:[],queries:[],runs:demo.runs,planned:[],registry:false}:r.data;
   if(!data)return r.error?<Feedback error={r.error}/>:<Loading/>;
   return <>
     <PageHead title="Sourcing" subtitle="Suivez les cycles, explorez de nouvelles sources et qualifiez les pistes." actions={<>
       <button className="btn" onClick={()=>navigate('/parametres')}>Instructions</button>
-      <button className="btn primary" disabled={isDemo||a.busy} onClick={()=>void a.act(async()=>{
-        const result=await api('/sourcing/run','POST',{});r.refresh();
-        if(!result)throw new Error('Un cycle est déjà en cours.');
-        if(result.state==='Erreur')throw new Error(result.detail);
-      },'Cycle enregistré dans le journal.')}><Play size={16}/> Lancer une recherche</button>
     </>}/>
     <Feedback error={r.error||a.error} notice={a.notice}/>
+    {!isDemo&&<div className="notice" role="status">
+      <strong>{data.paused?'Recherche suspendue':data.running?'Recherche en cours…':'Recherche automatique active'}</strong>
+      {data.next&&<> · Prochain passage le {formatDate(data.next,true)} (Paris)</>}
+      {data.runs[0]?.finished_at&&<div>Dernier passage · {data.runs[0].detail} · {data.runs[0].found} nouvelle(s) fiche(s)</div>}
+    </div>}
+    {data.registry&&tab==="Sources"&&<p className="notice">Les recherches se lancent automatiquement. Priorité à la France, avec un relais européen si une source est indisponible. Les liens ci-dessous permettent de suivre les fournisseurs et leurs échanges.</p>}
     <div className="tabs">{['Sources','Recherche manuelle','Pistes','Requêtes','Journal'].map(v=><button key={v} onClick={()=>setTab(v)} className={v===tab?'active':''}>{v}</button>)}</div>
     {tab==='Sources'&&<Section title="Sources autorisées" action={<button className="btn" disabled={isDemo||!isAdmin} onClick={()=>{setSourceLead(null);setDialog('source');}}><Plus size={16}/> Source</button>}>
       {data.sources.length?<div className="stack padded">{data.sources.map((s:Data)=>
@@ -38,6 +64,7 @@ export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boole
             {s.active?<Pause size={15}/>:<Play size={15}/>} {s.active?'Suspendre':'Activer'}</button>
         </div>)}</div>:<Empty icon={<Globe2 size={22}/>}>{data.registry?'L’Annuaire des Entreprises apparaît après le premier cycle.':'Aucune source automatique autorisée. Activez le registre français ou ajoutez un domaine autorisé.'}</Empty>}
     </Section>}
+    {tab==='Sources'&&!isDemo&&<Evidence key={data.runs[0]?.id} navigate={navigate}/>}
     {tab==='Recherche manuelle'&&<Section title="Sources commerciales à consulter">
       <div className="padded stack">
         <p>Recherchez d’abord Nuxe, toutes gammes confondues, puis Caudalie, Garancia, Filorga et L’Oréal. Enregistrez l’URL précise de l’offre ou du fournisseur repéré.</p>

@@ -11,6 +11,13 @@ export function nextSlot(date,minutes,offset=0) {
   return new Date((Math.floor((date.getTime()-phase)/step)+1)*step+phase).toISOString();
 }
 
+export function nextScheduledSlot(date,minutes,base,extra,enabled) {
+  const regular=nextSlot(date,minutes,base);
+  if(!enabled)return regular;
+  const additional=nextSlot(date,minutes,extra);
+  return regular<additional?regular:additional;
+}
+
 export function due(date,minutes,offset=0) {
   return (Math.floor(date.getTime()/60000)-offset)%minutes===0;
 }
@@ -26,7 +33,8 @@ export function scheduledCapacity(settings,env={}) {
   const gmailSlots=480/settings.gmail_minutes*(env.ENABLE_EXTRA_GMAIL_SLOTS==='1'?2:1);
   return {
     sourcingCycles,sourceSlots,sourceLimit:settings.source_limit,
-    scheduledSourceRequests:settings.automation_paused?0:Math.min(settings.source_limit,sourceSlots*2),
+    productiveSourceRequests:settings.automation_paused?0:Math.min(settings.source_limit,sourceSlots*2),
+    scheduledSourceRequests:settings.automation_paused?0:Math.min(settings.source_limit,sourceSlots*4),
     sendsPerLocalWindow:settings.automation_paused||settings.sending_paused||settings.simulation||settings.mode==='manual'||settings.send_fault||!settings.gmail_test_at?0:
       Math.min(sendLimits(settings).sent,gmailSlots),
   };

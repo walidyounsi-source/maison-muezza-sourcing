@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ArrowDownToLine, ArrowUpRight, ChevronRight, CircleAlert, LoaderCircle, Search, X } from 'lucide-react';
 
 export type Data = Record<string, any>;
+export const deliveryReady=(d?:Data)=>Boolean(d?.connected&&!d.sending_paused&&!d.automation_paused&&d.mode!=='manual'&&!d.send_fault&&d.gmail_test_at);
 export type Role = 'admin' | 'manager';
 export const STATUS = ['Découvert','À vérifier','Qualifié','À contacter','Brouillon prêt','Contacté','En attente','Relance programmée','Réponse reçue','En discussion','Catalogue reçu','Devis reçu','Opportunité intéressante','Fournisseur validé','Fournisseur actif','Non intéressé','Sans réponse','Exclu','Ne plus contacter'];
 export const CATEGORIES = ['Grossiste','Distributeur officiel','Déstockeur','Importateur / exportateur','Pharmacie / parapharmacie','Parfumerie','Hôtel / spa','Fabricant','Centrale / groupement','Salon / institut','Vente aux enchères','Plateforme B2B','Intermédiaire','Autre'];
@@ -24,14 +25,22 @@ export async function api<T = Data>(path:string,method='GET',body?:unknown):Prom
   return result as T;
 }
 
-export function useData<T=Data>(path:string,enabled=true) {
-  const [data,setData]=useState<T>();
+export function useData<T=Data>(path:string,enabled=true,poll=0) {
+  const [response,setData]=useState<{path:string;value:T}>();
+  const data=response?.path===path?response.value:undefined;
   const [error,setError]=useState('');
   const [version,setVersion]=useState(0);
   useEffect(()=>{
+    if(!enabled||!poll)return;
+    const refresh=()=>{if(!document.hidden)setVersion(v=>v+1);};
+    const timer=setInterval(refresh,poll);
+    document.addEventListener('visibilitychange',refresh);
+    return ()=>{clearInterval(timer);document.removeEventListener('visibilitychange',refresh);};
+  },[enabled,poll]);
+  useEffect(()=>{
     if(!enabled) return;
     let current=true;
-    api<T>(path).then(value=>{if(current){setData(value);setError('');}})
+    api<T>(path).then(value=>{if(current){setData({path,value});setError('');}})
       .catch(cause=>{if(current)setError(cause.message);});
     return ()=>{current=false;};
   },[path,version,enabled]);

@@ -6,6 +6,7 @@ export const demoSuppliers = [
   {id:'demo-c',name:'Riviera Stock Beauté',country:'FR',category:'Déstockeur',status:'À vérifier',score:76,brands:'Nuxe',created_at:recent(2)},
 ];
 export const demo = {
+  counts:{sent:16,today:2,review:3,queued:1,unread:1,inbox:5,used_initial:2,used_total:2},
   settings:{mode:'manual',cycles:2,max_new:5,max_mail:10,automation_paused:0,sending_paused:1},
   metrics:{today:4,week:12,total:48,qualified:18,to_contact:8,contacted:12,sent:16,replied:5,followups:3,
     catalogues:6,opportunities:4,partners:2,drafts:3,uncertain:0,review:1,leads:7},

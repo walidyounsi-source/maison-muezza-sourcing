@@ -12,6 +12,7 @@ export function approvedSource(env,sourceUrl) {
       /\.(?:local|internal|localhost|test|invalid)$/.test(host)) return '';
   const allow=new Set(list(env.SOURCE_HOSTS).map(s=>s.toLowerCase()));
   if (env.ENABLE_FR_REGISTRY==='1') allow.add(new URL(REGISTRY).hostname);
+  if(env.ENABLE_EU_REGISTRY==='1'&&['https://data.brreg.no/enhetsregisteret/api/enheter','https://avoindata.prh.fi/opendata-ytj-api/v3/companies'].includes(clean.split('?')[0]))return clean;
   return allow.has(host)?clean:'';
 }
 
@@ -110,7 +111,7 @@ export function extractSource(kind,raw,base,brands) {
     const data=JSON.parse(raw);
     return (data.results??[]).slice(0,4).flatMap(entry=>{
       const activities = [entry.activite_principale,...(entry.siege?.liste_enseignes??[])].join(' ');
-      if (!entry.siren || !/^(46\.45|46\.46|20\.42)/.test(activities)) return [];
+      if ((entry.etat_administratif&&entry.etat_administratif!=='A')||(entry.statut_diffusion&&entry.statut_diffusion!=='O')||!entry.siren || !/^(46\.45|46\.46|20\.42)/.test(activities)) return [];
       const official='https://annuaire-entreprises.data.gouv.fr/entreprise/'+encodeURIComponent(entry.siren);
       return [{url:official,title:entry.nom_complet,excerpt:'Registre public — activité '+entry.activite_principale,
         supplier:{name:entry.nom_complet,legal_name:entry.nom_raison_sociale??entry.nom_complet,
@@ -209,8 +210,73 @@ export async function saveSupplier(env,input,brands,id,allowMatch=false) {
   return {id:matches[0].id,created:false};
 }
 
+const nordic={'no-beauty':'NO','fi-beauty':'FI'};
+function registryPage(source,raw,page,brands) {
+  const data=JSON.parse(raw);
+  if(source.id==='no-beauty'){
+    if(!data.page)throw new Error('Réponse Brønnøysund invalide');
+    const entries=(data._embedded?.enheter??[]).flatMap(r=>{
+      const id=r.organisasjonsnummer;
+      if(!/^\d{9}$/.test(id)||r.organisasjonsform?.kode!=='AS'||r.naeringskode1?.kode!=='46.450'||
+        r.konkurs||r.underAvvikling||r.underTvangsavviklingEllerTvangsopplosning||!r.navn)return [];
+      return [{url:'https://data.brreg.no/enhetsregisteret/api/enheter/'+id,title:r.navn,
+        excerpt:'Brønnøysundregistrene · 46.450 · '+(r.aktivitet||[]).join(' '),
+        supplier:{name:r.navn,legal_name:r.navn,country:'NO',category:'Grossiste',registry:id,status:'À vérifier'}}];
+    });
+    return {entries,next:page<data.page.totalPages?page+1:1};
+  }
+  if(source.id==='fi-beauty'){
+    if(!Array.isArray(data.companies))throw new Error('Réponse PRH invalide');
+    const offset=((page-1)%25)*4;
+    const entries=data.companies.slice(offset,offset+4).flatMap(r=>{
+      const id=r.businessId?.value,name=r.names?.find(n=>n.type==='1'&&!n.endDate)?.name;
+      if(!/^\d{7}-\d$/.test(id)||!name||r.mainBusinessLine?.type!=='46450'||r.status!=='2'||r.tradeRegisterStatus!=='1'||
+        !r.companyForms?.some(f=>f.type==='16'&&!f.endDate)||r.companySituations?.some(s=>!s.endDate))return [];
+      return [{url:'https://avoindata.prh.fi/opendata-ytj-api/v3/companies?businessId='+id,title:name,
+        excerpt:'PRH Finlande · 46450 · commerce de gros de parfums et cosmétiques',
+        supplier:{name,legal_name:name,country:'FI',category:'Grossiste',registry:id,status:'À vérifier'}}];
+    });
+    return {entries,next:page*4<data.totalResults?page+1:1};
+  }
+  if(!Array.isArray(data.results))throw new Error('Réponse Annuaire invalide');
+  const entries=extractSource('registry',raw,source.url,brands);
+  for(const entry of entries){
+    entry.supplier.status='À vérifier';
+    if(source.id==='fr-lots'&&/destock/i.test(normalize(entry.title)))entry.supplier.category='Déstockeur';
+  }
+  return {entries,next:page<Math.min(100,data.total_pages)?page+1:1};
+}
+
+async function registryQuery(env,source,settings,brands) {
+  const history=await rows(env,`SELECT h.*,
+    coalesce(sum(CASE WHEN r.state='Écartée' OR s.status IN ('Exclu','Non intéressé','Ne plus contacter') THEN -2
+      WHEN s.favorite=1 OR s.status IN ('Qualifié','Fournisseur validé','Fournisseur actif','Opportunité intéressante') THEN 2
+      ELSE 0 END),0) AS feedback
+    FROM registry_terms h LEFT JOIN search_results r ON r.source_id=h.source_id AND r.term=h.term
+    LEFT JOIN suppliers s ON s.id=r.supplier_id WHERE h.source_id=? GROUP BY h.term`,source.id);
+  const known=new Map(history.map(item=>[normalize(item.term),item]));
+  if(nordic[source.id]){
+    const query='Commerce de gros · parfums et cosmétiques';
+    const previous=known.get(normalize(query));
+    if(previous?.page===1&&previous.checked_at>afterDays(now(),-14))return;
+    return {query,country:nordic[source.id],language:source.id==='fi-beauty'?'fi':'no',page:previous?.page||1};
+  }
+  const terms=source.id==='fr-lots'?['destockage','solde','surplus','stock','discount','liquidation','lots','outlet','déstock','surstock']:[settings.focus,'cosmetique','beauté','parfums','dermocosmetique','soins','cosmetics','nature','laboratoire',
+    ...brands.map(b=>b.name)].filter(Boolean);
+  const explore=source.attempts%3===2;
+  const candidates=terms.map((query,index)=>{
+    const past=known.get(normalize(query));
+    const age=past?(Date.now()-Date.parse(past.checked_at))/86400000:Infinity;
+    const page=past?.page||1;
+    const score=past?past.fresh+Math.max(-4,Math.min(4,past.feedback))+age/7:explore?100:2;
+    return {query,country:'FR',language:'fr',score:score-index/1000,page,age};
+  });
+  return candidates.filter(item=>item.age>=(item.page===1?14:0.5)).sort((a,b)=>b.score-a.score)[0];
+}
+
 async function chooseQuery(env,source,settings,brands) {
-  const history=await rows(env,'SELECT query,country,language,hits,error,next_page FROM search_queries WHERE source_id=? ORDER BY attempted_at DESC LIMIT 1500',source.id);
+  if(source.kind==='registry')return registryQuery(env,source,settings,brands);
+  const history=await rows(env,'SELECT query,country,hits,error FROM search_queries WHERE source_id=? ORDER BY attempted_at DESC LIMIT 1500',source.id);
   const used=new Set(history.filter(r=>!r.error).map(r=>normalize(r.query)+'|'+r.country));
   const stats=new Map();
   for(const entry of history){
@@ -218,24 +284,13 @@ async function chooseQuery(env,source,settings,brands) {
     const past=stats.get(entry.country)||{hits:0,attempts:0};
     stats.set(entry.country,{hits:past.hits+entry.hits,attempts:past.attempts+1});
   }
-  const registry=source.kind==='registry';
-  const countries=registry?['FR']:source.country?[source.country]:list(settings.countries);
-  let terms=makeQueries(brands,countries,settings.focus);
-  if(registry) {
-    terms=terms.map(item=>({...item,
-      query:item.query.replace(/grossiste cosmétique|déstockage beauté|produits accueil hôtel|parapharmacie/i,'').trim()||'cosmetique'}));
-  }
+  const terms=makeQueries(brands,source.country?[source.country]:list(settings.countries),settings.focus);
   const exploration=source.attempts%4===3;
   const rank=item=>{
     const past=stats.get(item.country)||{hits:0,attempts:0};
     return item.rank-(exploration?Math.max(0,8-past.attempts)*5:Math.min(10,4*past.hits/(past.attempts+2)));
   };
-  if(registry&&exploration) terms.unshift(...['beauté','dermocosmétique','parfumerie','hygiène','cosmetique hotelier'].map(query=>
-    ({query,country:'FR',language:'fr',rank:19})));
-  const pending=registry?history.find(r=>r.next_page):null;
-  if(pending&&source.attempts%3===2) return {...pending,page:pending.next_page};
-  return terms.sort((a,b)=>rank(a)-rank(b)).find(r=>!used.has(normalize(r.query)+'|'+r.country))
-    ??(pending?{...pending,page:pending.next_page}:null);
+  return terms.sort((a,b)=>rank(a)-rank(b)).find(r=>!used.has(normalize(r.query)+'|'+r.country));
 }
 
 export async function search(env,{manual=false,slot,roundStart,actor='cron'}={}) {
@@ -246,8 +301,12 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
     if (!manual&&(await row(env,'SELECT id FROM agent_runs WHERE id=?',id))) return null;
     const started=now();
     if (settings.countries.split(',').includes('FR') && env.ENABLE_FR_REGISTRY==='1') {
-      await run(env,`INSERT OR IGNORE INTO search_strategies(id,name,kind,url,permission,country)
-        VALUES ('fr-registry','Annuaire des Entreprises','registry',?,'API publique — données ouvertes','FR')`,REGISTRY);
+      await env.DB.batch([
+        q(env,`INSERT OR IGNORE INTO search_strategies(id,name,kind,url,permission,country)
+          VALUES ('fr-registry','Annuaire des Entreprises · Grossistes beauté','registry',?,'API publique · 46.45Z','FR')`,REGISTRY),
+        q(env,`INSERT OR IGNORE INTO search_strategies(id,name,kind,url,permission,country)
+          VALUES ('fr-makers','Annuaire des Entreprises · Fabricants beauté','registry',?,'API publique · 20.42Z','FR')`,REGISTRY+'?activite_principale=20.42Z'),
+      ]);
     }
     const brands=await rows(env,'SELECT * FROM brands WHERE active=1 ORDER BY priority,name LIMIT 100');
     const exploration=Math.floor(Date.now()/900000)%4===3;
@@ -258,7 +317,8 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
       ORDER BY CASE WHEN ? THEN coalesce(last_at,'') END ASC,
       CASE WHEN country='FR' AND kind<>'registry' THEN 0
         WHEN country='FR' OR kind='registry' THEN 1 ELSE 2 END,
-      (attempts=0) DESC,(hits+1.0)/(attempts+2.0) DESC,coalesce(last_at,'') ASC LIMIT 12`,
+      (attempts=0) DESC,CASE WHEN kind='registry' THEN coalesce(last_at,'') END ASC,
+      (hits+1.0)/(attempts+2.0) DESC,coalesce(last_at,'') ASC LIMIT 12`,
       started,new Date(Date.now()-15*60000).toISOString(),settings.countries,started,Number(exploration));
     await env.DB.batch([
       q(env,"UPDATE agent_runs SET state='Interrompu',finished_at=? WHERE kind IN ('Manuel','Planifié') AND state='En cours' AND started_at<?",
@@ -271,7 +331,7 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
     const recentHosts=roundStart?new Set((await rows(env,'SELECT url FROM search_strategies WHERE last_at>=?',roundStart))
       .map(source=>new URL(source.url).host)):new Set();
     for (const source of sources) {
-      if(requests>=1||prior>=settings.source_limit) break;
+      if(requests>errors||requests>=2||prior>=settings.source_limit) break;
       if(!approvedSource(env,source.url)) continue;
       const target=new URL(source.url);
       if(recentHosts.has(target.host)) continue;
@@ -284,14 +344,17 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
         target.searchParams.set('q',query.query);target.searchParams.set('country',query.country);
         target.searchParams.set('language',query.language);
       }
-      if(source.kind==='registry') {
+      if(nordic[source.id]){
+        target.searchParams.set('page',String(source.id==='fi-beauty'?Math.ceil(query.page/25):query.page-1));
+      }else if(source.kind==='registry') {
         target.searchParams.set('q',query.query);target.searchParams.set('per_page','4');
-        target.searchParams.set('page',String(query.page??1));
         target.searchParams.set('etat_administratif','A');
-        target.searchParams.set('activite_principale','46.45Z,46.46Z,20.42Z');
+        target.searchParams.set('activite_principale',source.id==='fr-makers'?'20.42Z':'46.45Z');
+        target.searchParams.set('page',String(query.page));
       }
       requests++;
-      let hits=0, error=null, cooldown=afterDays(started,1), etag=source.etag, nextPage=query.next_page??null;
+      recentHosts.add(target.host);
+      let hits=0, nextPage=1, error=null, cooldown=afterDays(started,1), etag=source.etag;
       try {
         if(source.kind!=='registry'){
           const robots=await sourceRobots(env,target,settings.source_limit);
@@ -302,13 +365,10 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
         const response=await sourceRequest(env,target.href,settings.source_limit,source.kind==='registry'||searchable?null:etag);
         if(response.status!==304){
           if(!response.ok) throw httpError(response);
-          const body=await bodyLimit(response,96000);
-          const extracted=extractSource(source.kind,body,source.url,brands);
-          if(source.kind==='registry') {
-            const page=query.page??1;
-            const data=JSON.parse(body);
-            nextPage=page<3&&page<data.total_pages?page+1:null;
-          }
+          const raw=await bodyLimit(response,source.id==='fi-beauty'?800000:96000);
+          const page=source.kind==='registry'?registryPage(source,raw,query.page,brands):null;
+          if(page)nextPage=page.next;
+          const extracted=page?.entries??extractSource(source.kind,raw,source.url,brands);
           for (const entry of extracted.slice(0,5)) {
             const checked=now();
             let supplier=null;
@@ -326,9 +386,9 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
                 DO UPDATE SET observed_at=excluded.observed_at,ean=excluded.ean,category=excluded.category`,
                 uuid(),name,text(item.brand,120),text(item.reference,90),text(item.ean,26),text(item.category,100),entry.url,checked);
             }
-            await run(env,`INSERT INTO search_results (id,url,title,excerpt,supplier_id,source_id,created_at) VALUES (?,?,?,?,?,?,?)
+            await run(env,`INSERT INTO search_results (id,url,title,excerpt,supplier_id,source_id,created_at,term) VALUES (?,?,?,?,?,?,?,?)
               ON CONFLICT(url) DO UPDATE SET supplier_id=coalesce(excluded.supplier_id,search_results.supplier_id)`,
-              uuid(),entry.url,text(entry.title,220)||entry.url,text(entry.excerpt,500),supplier?.id??null,source.id,checked);
+              uuid(),entry.url,text(entry.title,220)||entry.url,text(entry.excerpt,500),supplier?.id??null,source.id,checked,query.query);
             hits++;
           }
           etag=response.headers.get('etag');
@@ -344,19 +404,24 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
           cooldown=retryAt(null,source.consecutive_errors);
         }
       }
-      messages.push(source.name+' : '+(error||hits+' piste(s)'));
+      messages.push(source.name+(query.page?' · '+query.query+' p. '+query.page:'')+' : '+(error||hits+' piste(s)'));
       const recorded=now();
       await env.DB.batch([
-        q(env,`INSERT INTO search_queries VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,query,country)
-          DO UPDATE SET attempted_at=excluded.attempted_at,hits=excluded.hits,error=excluded.error,next_page=excluded.next_page`,
-          uuid(),source.id,query.query,query.country,query.language,recorded,hits,error,nextPage),
+        ...(query.page&&!error?[q(env,`INSERT INTO registry_terms VALUES (?,?,?,?,?)
+          ON CONFLICT(source_id,term) DO UPDATE SET page=excluded.page,fresh=excluded.fresh,checked_at=excluded.checked_at`,
+          source.id,query.query,nextPage,found,recorded)]:[]),
+        q(env,`INSERT INTO search_queries (id,source_id,query,country,language,attempted_at,hits,error) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_id,query,country)
+          DO UPDATE SET attempted_at=excluded.attempted_at,hits=excluded.hits,error=excluded.error`,
+          uuid(),source.id,query.query,query.country,query.language,recorded,hits,error),
         q(env,`UPDATE search_strategies SET attempts=attempts+1,hits=hits+?,last_at=?,last_error=?,
           cooldown_until=?,etag=?,consecutive_errors=CASE WHEN ? IS NULL THEN 0 ELSE consecutive_errors+1 END WHERE id=?`,
           hits,recorded,error,cooldown,etag,error,source.id),
       ]);
     }
-    const detail=messages.join(' · ') || (prior>=settings.source_limit?'Quota de recherche atteint':'Aucune source autorisée prête pour ce cycle');
-    const state=requests?(errors?'Erreur':'Terminé'):'Reporté';
+    const pending=messages.length?null:await row(env,'SELECT min(cooldown_until) AS next FROM search_strategies WHERE active=1 AND cooldown_until>?',started);
+    const detail=messages.join(' · ') || (prior>=settings.source_limit?'Quota de recherche atteint':pending?.next?
+      'Sources en pause, prochaine disponibilité à partir du '+pending.next.slice(0,16).replace('T',' ')+' UTC':'Aucune source autorisée prête pour ce cycle');
+    const state=requests?(errors===requests?'Erreur':'Terminé'):'Reporté';
     await run(env,'UPDATE agent_runs SET state=?,finished_at=?,detail=?,found=? WHERE id=?',state,now(),detail,found,id);
     if(manual) await audit(env,actor,'sourcing.run',id);
     return {id,state,detail,found};

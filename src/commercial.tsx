@@ -64,6 +64,40 @@ async function extract(file:File){
   throw new Error('Formats acceptés : CSV, XLSX et PDF.');
 }
 
+export function GmailFile({file,refresh}:{file:Data;refresh:()=>void}){
+  const a=useAction();
+  const allowed=/\.(pdf|xlsx|csv|png|jpe?g|docx|txt)$/i.test(file.name);
+  const issue=file.size>5242880?'Fichier supérieur à 5 Mo':!allowed?'Format non pris en charge':'';
+  function load(parse:boolean){
+    void a.act(async()=>{
+      const res=await fetch('/api/gmail/file',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:file.id})});
+      if(!res.ok)throw new Error((await res.json()).error||'Fichier indisponible');
+      const blob=await res.blob();
+      if(!parse){
+        const link=document.createElement('a');
+        link.href=URL.createObjectURL(blob);link.download=file.name;link.click();
+        setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+        return;
+      }
+      const parsed=await extract(new File([blob],file.name));
+      for(let offset=0;offset<Math.max(1,parsed.records.length);offset+=24){
+        await api('/catalogues','POST',{document_id:file.id,import_file:true,offset,
+          final:offset+24>=parsed.records.length,excerpt:parsed.excerpt,records:parsed.records.slice(offset,offset+24)});
+      }
+      refresh();
+    },parse?'Import terminé. Vérifiez le résultat dans Catalogues.':'');
+  }
+  return <div className="stack">
+    <strong>{file.name} · {Math.ceil(file.size/1024)} Ko</strong>
+    {issue?<small>{issue}</small>:<div className="page-actions">
+      <button className="btn" disabled={a.busy} onClick={()=>load(false)}>Télécharger</button>
+      {file.state==='À importer'&&/\.(csv|xlsx|pdf)$/i.test(file.name)&&
+        <button className="btn" disabled={a.busy} onClick={()=>load(true)}>Importer dans Catalogues</button>}
+    </div>}
+    <Feedback error={a.error} notice={a.notice}/>
+  </div>;
+}
+
 export function Catalogues({isDemo}:{isDemo:boolean}){
   const r=useData('/catalogues',!isDemo),s=useData<Data[]>('/suppliers',!isDemo),a=useAction();
   const [editing,setEditing]=useState<Data|null>(null),[adding,setAdding]=useState(false),[query,setQuery]=useState('');
@@ -107,6 +141,7 @@ export function Catalogues({isDemo}:{isDemo:boolean}){
       </Form>
     </Modal>}
     {doc&&<Modal title={doc.name} close={()=>setDoc(null)}>
+      {doc.size!=null&&<GmailFile file={doc} refresh={()=>{setDoc(null);r.refresh();}}/>}
       <Badge>{doc.state}</Badge><p className="message-body">{doc.excerpt||'Aucun extrait disponible.'}</p>
       <button className="btn" onClick={()=>{setEditing({document_id:doc.id});setDoc(null);}}><Plus size={15}/> Ajouter une référence</button>
     </Modal>}

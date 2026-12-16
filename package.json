@@ -16,6 +16,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@pushforge/builder": "^2.0.5",
     "lucide-react": "^0.577.0",
     "papaparse": "^5.5.3",
     "pdfjs-dist": "^6.5.438",

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { classifyReply,draft,makeQueries,margin,sendingWindow,supplierInput } from '../worker/domain.js';
 import { approvedSource,extractSource,robotRules } from '../worker/sourcing.js';
 import { decode,open,seal } from '../worker/security.js';
-import { mime } from '../worker/gmail.js';
+import { gmailConfigured, mime } from '../worker/gmail.js';
 
 const brands=[{name:'Nuxe',priority:1,active:1,ranges:'Rêve de Miel'},{name:'Caudalie',priority:2,active:0}];
 
@@ -36,6 +36,7 @@ test('les brouillons sont contextualisés et ne citent que les marques connues',
 
 test('la classification distingue catalogue, refus, opposition et message incertain',()=>{
   assert.equal(classifyReply('Catalogue', 'Veuillez trouver ci-joint notre catalogue.'),'Catalogue reçu');
+  assert.equal(classifyReply('Re', 'STOP\n\nLe 10 oct. a écrit : texte'),'Désinscription');
   assert.equal(classifyReply('Re: Wholesale enquiry','Please remove me from your list.'),'Désinscription');
   assert.equal(classifyReply('Re: Wholesale enquiry','We do not work with resellers, not interested.'),'Refus');
   assert.equal(classifyReply('Re: Merci','Oui, peut-être.'),'Réponse à analyser manuellement');
@@ -91,9 +92,17 @@ test('la clé de jeton est nécessaire au déchiffrement et MIME garde un ID sta
   assert.ok(!cipher.includes('example-fixture'));
   assert.deepEqual(await open(env,cipher),{refresh:'example-fixture'});
   await assert.rejects(open(other,cipher));
-  const result=decode(mime({id:'id-42',recipient:'ops@example.com',subject:'Objet\r\nBcc: other@example.com',body:'Test'},null));
+  const result=decode(mime({id:'id-42',recipient:'ops@example.com',subject:'Objet\r\nBcc: other@example.com',body:'Test'},null,'mailbox@example.com'));
+  assert.match(result,/From: Maison Muezza <mailbox@example\.com>/);
   assert.match(result,/Message-ID: <id-42@muezza-sourcing.invalid>/);
   assert.doesNotMatch(result,/\r\nBcc:/);
+});
+
+test('OAuth exige une adresse autorisée côté serveur',()=>{
+  const config={GMAIL_CLIENT_ID:'fixture',GMAIL_CLIENT_SECRET:'fixture',APP_ORIGIN:'https://example.com',TOKEN_SECRET:'fixture'};
+  assert.equal(gmailConfigured(config),false);
+  assert.equal(gmailConfigured({...config,GMAIL_ACCOUNT:'invalide'}),false);
+  assert.equal(gmailConfigured({...config,GMAIL_ACCOUNT:'mailbox@example.com'}),true);
 });
 
 test('le report respecte Retry-After et augmente progressivement sans en-tête',async ()=>{

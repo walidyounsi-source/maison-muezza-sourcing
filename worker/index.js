@@ -1,9 +1,11 @@
-import {systemInformation} from './system.js';
+import {deliver,device} from './push.js';
+import {mailbox,delivery} from './mailbox.js';
 import {AppError,audit,q,readBody,row,rows,run} from './db.js';
-import {BLOCKED_STATUS,CHECKS,draft,email,list,makeQueries,now,text,url,uuid} from './domain.js';
-import {completeOAuth,disconnect,gmailConfigured,gmailCycle,queue,startOAuth,suppress,testMail} from './gmail.js';
+import {BLOCKED_STATUS,CHECKS,draft,email,list,MARKET,makeQueries,now,text,url,uuid} from './domain.js';
+import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailConfigured,gmailCycle,queue,signedBody,startOAuth,suppress,testMail} from './gmail.js';
+import {overview,reports,nextSearch} from './overview.js';
+import {systemInformation} from './system.js';
 import {due,EXTRA_CRON,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
-import {overview,reports} from './overview.js';
 import {sameOrigin,session,sessionCookie,sha64,signIn} from './security.js';
 import {approvedSource,saveSupplier,search} from './sourcing.js';
 import {parseSupplier} from './db.js';
@@ -86,16 +88,32 @@ async function updateSettings(env,b,actor) {
       throw new AppError(400,'Fréquence non prise en charge');
     await run(env,`UPDATE settings SET source_minutes=?,gmail_minutes=?,source_limit=?,gmail_limit=?,signature=?,countries=?,target_price=?,focus=? WHERE id=1`,
       sourceMinutes,gmailMinutes,count(b.source_limit??settings.source_limit,1,1000),count(b.gmail_limit??settings.gmail_limit,1,1000),
-      text(b.signature,350)||'L’équipe Maison Muezza',countries.join(','),numeric(b.target_price),text(b.focus,160));
+      settings.signature,countries.join(','),numeric(b.target_price),text(b.focus,160));
   }
   await audit(env,actor.role,'settings.update',text(b.action,80));
   return row(env,'SELECT * FROM settings WHERE id=1');
 }
 
-async function supplierRoute(env,id,method,b,actor) {
+function validateContact(input){
+  if(!input.published)return;
+  if(!email(input.email)||!url(text(input.details?.contactEvidence,500)))
+    throw new AppError(400,'Vérifiez l’adresse professionnelle et le lien HTTPS de publication.');
+  if(input.status!=='À contacter')return;
+  const zone=text(input.details?.timezone,80)||MARKET[text(input.country,2).toUpperCase()]?.[1];
+  try{
+    if(!zone)throw new Error();
+    new Intl.DateTimeFormat('fr',{timeZone:zone});
+  }catch{
+    throw new AppError(400,'Renseignez le fuseau horaire IANA dans les informations complémentaires pour ce pays.');
+  }
+}
+
+async function supplierRoute(env,id,method,b,actor,ctx) {
   if(method==='GET') {
     const supplier=await findSupplier(env,id);
-    return {supplier,opportunityScore:await row(env,'SELECT * FROM supplier_opportunity_scores WHERE id=?',id),
+    const gate=await delivery(env);
+    const initial=await row(env,"SELECT id,status,held,recipient,sent_at,created_at,error FROM outreach_queue WHERE supplier_id=? AND kind='initial'",id);
+    return {supplier,delivery:gate,initial,estimate:await estimateContact(env,initial,gate),opportunityScore:await row(env,'SELECT * FROM supplier_opportunity_scores WHERE id=?',id),
       sources:await rows(env,'SELECT * FROM supplier_sources WHERE supplier_id=? ORDER BY checked_at DESC LIMIT 40',id),
       check:await rows(env,"SELECT * FROM compliance_checks WHERE owner_type='supplier' AND owner_id=?",id),
       docs:await rows(env,'SELECT * FROM documents WHERE supplier_id=? ORDER BY created_at DESC LIMIT 30',id),
@@ -106,10 +124,16 @@ async function supplierRoute(env,id,method,b,actor) {
   if(method==='PATCH') {
     const supplier=await findSupplier(env,id);
     const input={...supplier,...b,details:{...supplier.details,...b.details}};
+    if(b.status==='À contacter'&&(!input.published||!input.email||!input.details.contactEvidence||!input.details.outreachBasis)){
+      input.details.contactSearch='pending';
+      input.published=false;
+    }
+    if(input.published&&b.published)validateContact(input);
     await saveSupplier(env,input,await brandRows(env),id);
     if(url(b.source)) await run(env,'INSERT OR IGNORE INTO supplier_sources VALUES (?,?,?,?)',id,url(b.source),now(),'Source ajoutée par un utilisateur');
     if(BLOCKED_STATUS.includes(input.status)) await suppress(env,'supplier',id,input.status);
     await audit(env,actor.role,'supplier.update',id);
+    if(b.status==='À contacter'||b.status==='Qualifié'||b.published&&(!supplier.published||!supplier.details.outreachBasis||supplier.risk>=60||!supplier.country))await firstContact(env,id,ctx);
     return findSupplier(env,id);
   }
   throw new AppError(405,'Méthode non autorisée');
@@ -130,10 +154,12 @@ async function api(env,request,path,params,actor,ctx) {
       ...['q','status','country','category','brand'].flatMap(k=>Array(2).fill(text(params.get(k),180))),
       Math.min(10000,Math.max(0,Number.parseInt(params.get('offset'))||0)))).map(parseSupplier);
   if(path==='/suppliers'&&post) {
+    validateContact(b);
     const result=await saveSupplier(env,b,await brandRows(env));
     if(url(b.source)) await run(env,'INSERT OR IGNORE INTO supplier_sources VALUES (?,?,?,?)',
       result.id,url(b.source),now(),'Source ajoutée par un utilisateur');
     await audit(env,actor.role,'supplier.create',result.id);
+    await firstContact(env,result.id,ctx);
     return result;
   }
   if(path==='/suppliers/import'&&post) {
@@ -143,7 +169,7 @@ async function api(env,request,path,params,actor,ctx) {
     const rejected=[];
     for (const [index,input] of b.records.entries()) {
       try {
-        const {id,created}=await saveSupplier(env,{...input,status:'À vérifier',published:0},brands,null,true);
+        const {id,created}=await saveSupplier(env,{...input,details:{...input.details,contactSearch:'manual'},status:'À vérifier',published:0},brands,null,true);
         if(created) imported++; else duplicates++;
         if(url(input.source)) await run(env,'INSERT OR IGNORE INTO supplier_sources VALUES (?,?,?,?)',id,url(input.source),now(),'Import CSV');
       } catch(error) {
@@ -159,7 +185,7 @@ async function api(env,request,path,params,actor,ctx) {
       json_extract(details,'$.city') AS city,json_extract(details,'$.phone') AS phone,updated_at FROM suppliers
       ORDER BY name LIMIT 5000`);
   }
-  if(/^\/suppliers\/[^/]+$/.test(path)) return supplierRoute(env,path.split('/').at(-1),method,b,actor);
+  if(/^\/suppliers\/[^/]+$/.test(path)) return supplierRoute(env,path.split('/').at(-1),method,b,actor,ctx);
 
   if(path==='/brands'&&get) return brandRows(env);
   if(path==='/brands/products'&&get) return rows(env,`SELECT p.*,b.id AS tracked FROM products p
@@ -181,9 +207,22 @@ async function api(env,request,path,params,actor,ctx) {
     return {ok:true};
   }
 
+  if(path==='/sourcing/evidence'&&get){
+    const query='%'+text(params.get('q'),100)+'%';
+    const offset=Math.max(0,Number.parseInt(params.get('offset'))||0);
+    return rows(env,`SELECT ss.*,s.name,s.country,s.category,s.status,s.published,json_extract(s.details,'$.contactSearch') AS contact_search,
+      (SELECT max(o.sent_at) FROM outreach_queue o WHERE o.supplier_id=s.id AND o.status='sent') AS last_sent,
+      (SELECT max(t.replied_at) FROM email_threads t WHERE t.supplier_id=s.id) AS last_reply
+      FROM supplier_sources ss JOIN suppliers s ON s.id=ss.supplier_id
+      WHERE s.name LIKE ? OR s.category LIKE ? OR ss.url LIKE ? OR ss.excerpt LIKE ? OR s.country=?
+      ORDER BY (s.country='FR') DESC,ss.checked_at DESC,ss.supplier_id,ss.url LIMIT 21 OFFSET ?`,
+      query,query,query,query,text(params.get('q'),100).toUpperCase(),offset);
+  }
   if(path==='/sourcing'&&get) {
     const settings=await row(env,'SELECT * FROM settings WHERE id=1');
-    return {sources:await rows(env,`SELECT s.*,nullif(max(coalesce(s.cooldown_until,''),coalesce(b.until_at,'')),'') available_at
+    return {paused:!!settings.automation_paused,next:nextSearch(settings,new Date(),env),
+      running:!!await row(env,"SELECT 1 FROM leases WHERE id='sourcing' AND expires_at>?",now()),
+      sources:await rows(env,`SELECT s.*,nullif(max(coalesce(s.cooldown_until,''),coalesce(b.until_at,'')),'') available_at
       FROM search_strategies s LEFT JOIN source_backoff b ON substr(s.url,9)||'/' LIKE b.host||'/%'
       ORDER BY s.active DESC,s.name LIMIT 60`),
       leads:await rows(env,"SELECT * FROM search_results ORDER BY created_at DESC LIMIT 70"),
@@ -271,10 +310,17 @@ async function api(env,request,path,params,actor,ctx) {
     if(b.authorized!==true) throw new AppError(400,'Confirmer l’envoi à l’adresse de test configurée');
     return testMail(env,actor.role);
   }
+  if(path==='/push'&&post)return device(env,b.action,b.subscription);
+  if(path==='/notifications'&&get) return {events:await rows(env,'SELECT * FROM notifications ORDER BY id DESC LIMIT 50')};
   if(path==='/gmail/sync'&&post) return gmailCycle(env,{manual:true});
+  if(path==='/messages'&&get&&params.has('box')) return mailbox(env,params);
   if(path==='/messages'&&get) return {
+    delivery:await row(env,`SELECT mode,sending_paused,automation_paused,gmail_test_at,send_fault,
+      EXISTS(SELECT 1 FROM gmail_connection) AS connected FROM settings WHERE id=1`),
     outgoing:await rows(env,`SELECT o.*,s.name AS supplier FROM outreach_queue o LEFT JOIN suppliers s ON s.id=o.supplier_id
       ORDER BY o.created_at DESC LIMIT 100`),
+    files:await rows(env,`SELECT f.message_id,f.size,d.id,d.name,d.state FROM gmail_files f JOIN documents d ON d.id=f.document_id
+      WHERE f.message_id IN (SELECT gmail_id FROM email_messages ORDER BY received_at DESC LIMIT 100)`),
     incoming:await rows(env,`SELECT m.*,s.name AS supplier,s.id AS supplier_id FROM email_messages m
       JOIN email_threads t ON m.gmail_thread=t.gmail_id JOIN suppliers s ON t.supplier_id=s.id ORDER BY received_at DESC LIMIT 100`),
   };
@@ -297,6 +343,7 @@ async function api(env,request,path,params,actor,ctx) {
     if(!id) throw new AppError(409,'Une prise de contact existe déjà pour ce fournisseur');
     if(initial) await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=?",supplier.id);
     await audit(env,actor.role,'outreach.draft',id);
+    if(b.reply) return {id,draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id)};
     return {id};
   }
   if(path==='/messages/draft'&&method==='PATCH') {
@@ -311,14 +358,23 @@ async function api(env,request,path,params,actor,ctx) {
       await run(env,"UPDATE outreach_queue SET status='cancelled',error='Clôturé sans nouvel envoi après vérification',updated_at=? WHERE id=? AND status IN ('uncertain','sending')",now(),id);
     } else {
       if(!['draft','approved'].includes(item.status)) throw new AppError(409,'Ce message ne peut plus être modifié');
+      if(!['hold','save','approve','cancel'].includes(b.action))throw new AppError(400,'Action inconnue');
+      if(!item.supplier_id)throw new AppError(409,'Message interne');
+      if(b.version&&b.version!==item.updated_at)throw new AppError(409,'Ce brouillon a changé. Actualisez la messagerie.');
+      if(b.action==='hold'){
+        const updated=await run(env,`UPDATE outreach_queue SET held=1,status='draft',approval_at=NULL,updated_at=?
+          WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,now(),id,item.updated_at);
+        if(!updated.meta.changes)throw new AppError(409,'Message déjà pris en charge');
+        return {draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id)};
+      }
       const status=b.action==='approve'?'approved':b.action==='cancel'?'cancelled':'draft';
       const subject=text(b.subject,150)||item.subject,body=text(b.body,8000)||item.body;
       const fr=(await row(env,'SELECT country FROM suppliers WHERE id=?',item.supplier_id))?.country==='FR';
-      const optOut=fr?'Si vous souhaitez ne plus recevoir de messages de notre part, répondez « stop ».':
+      const optOut=fr?'Pour ne plus être contacté, répondez « stop ».':
         'If you’d prefer not to hear from us again, just reply “stop”.';
-      const updatedBody=body.includes('stop')?body:body+'\n\n'+optOut;
-      const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,updated_at=?,approval_at=?
-        WHERE id=? AND status IN ('draft','approved')`,subject,updatedBody,status,now(),status==='approved'?now():null,id);
+      const updatedBody=/\bstop\b/i.test(body)?body:body+'\n\n'+optOut;
+      const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,held=?,updated_at=?,approval_at=?
+        WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signedBody(updatedBody),status,Number(status==='draft'),now(),status==='approved'?now():null,id,item.updated_at);
       if(!update.meta.changes) throw new AppError(409,'Le statut du message a changé');
     }
     await audit(env,actor.role,'outreach.'+text(b.action,50),id);
@@ -329,7 +385,7 @@ async function api(env,request,path,params,actor,ctx) {
     return {ok:true};
   }
 
-  if(path==='/catalogues'&&get) return {documents:await rows(env,'SELECT * FROM documents ORDER BY created_at DESC LIMIT 100'),
+  if(path==='/catalogues'&&get) return {documents:await rows(env,'SELECT d.*,f.size FROM documents d LEFT JOIN gmail_files f ON d.id=f.document_id ORDER BY created_at DESC LIMIT 100'),
     quotations:await rows(env,`SELECT q.*,d.supplier_id,d.name AS document,s.name AS supplier FROM quotations q
       JOIN documents d ON d.id=q.document_id LEFT JOIN suppliers s ON s.id=d.supplier_id
       ORDER BY d.created_at DESC,q.name LIMIT 500`)};
@@ -338,8 +394,18 @@ async function api(env,request,path,params,actor,ctx) {
     if(records.length>24) throw new AppError(400,'Maximum de 24 références par lot');
     const doc=validId(b.document_id);
     if(doc) {
+      if(b.import_file){
+        if(!Number.isInteger(b.offset)||b.offset<0||b.offset+records.length>100)throw new AppError(400,'Lot invalide');
+        const file=await row(env,`SELECT d.state FROM gmail_files f JOIN documents d ON d.id=f.document_id WHERE d.id=?`,doc);
+        if(file?.state!=='À importer')throw new AppError(409,'Document déjà importé ou indisponible');
+        const writes=records.map((item,index)=>quoteWrite(env,doc,doc+'-'+(b.offset+index),item));
+        if(b.final)writes.push(q(env,'UPDATE documents SET state=?,excerpt=? WHERE id=?',
+          b.offset+records.length?'Extrait':'Analyse manuelle requise',text(b.excerpt,10000),doc));
+        if(writes.length)await env.DB.batch(writes);
+        return {id:doc};
+      }
       if(!await row(env,'SELECT id FROM documents WHERE id=?',doc)) throw new AppError(404,'Document introuvable');
-      await env.DB.batch(records.map(item=>quoteWrite(env,doc,uuid(),item)));
+      if(records.length)await env.DB.batch(records.map(item=>quoteWrite(env,doc,uuid(),item)));
       return {id:doc};
     }
     if(!text(b.name,180)) throw new AppError(400,'Nom de document requis');
@@ -435,9 +501,25 @@ export default {
         return json({ok:true},200,{'Set-Cookie':await signIn(env,request,await readBody(request,4096))});
       }
       const actor=await session(env,request);
-      if(path==='/session'&&request.method==='GET') return json({role:actor?.role??null,
+      if(path==='/session'&&request.method==='GET') return json({role:actor?.role??null,canReturn:!!actor?.canReturn,
         configured:Boolean(env.SESSION_SECRET&&(env.ADMIN_KEY||env.MANAGER_KEY))});
       if(!actor) throw new AppError(401,'Connexion requise');
+      if(path==='/gmail/file'&&request.method==='POST'){
+        const {id}=await readBody(request,1024);
+        return await downloadFile(env,validId(id));
+      }
+      if(path==='/session/admin'&&request.method==='POST') {
+        if(!actor.canReturn)throw new AppError(403,'Clé administrateur requise');
+        await run(env,"UPDATE sessions SET actor='admin' WHERE id=? AND actor='manager'",await sha64(actor.nonce));
+        await audit(env,'admin','session.admin','');
+        return json({ok:true});
+      }
+      if(path==='/session/gestion'&&request.method==='POST') {
+        admin(actor);
+        await run(env,"UPDATE sessions SET actor='manager' WHERE id=?",await sha64(actor.nonce));
+        await audit(env,'admin','session.gestion','');
+        return json({ok:true});
+      }
       if(path==='/logout'&&request.method==='POST') {
         await run(env,'DELETE FROM sessions WHERE id=?',await sha64(actor.nonce));
         return json({ok:true},200,{'Set-Cookie':sessionCookie(request,'',0)});
@@ -458,6 +540,7 @@ export default {
   },
   async scheduled(event,env){
     const date=new Date(event.scheduledTime), settings=await row(env,'SELECT * FROM settings WHERE id=1');
+    if(event.cron==='*/5 * * * *')return deliver(env);
     if(settings.automation_paused) return;
     const extraSource=event.cron===EXTRA_CRON&&env.ENABLE_EXTRA_SOURCE_SLOTS==='1'&&due(date,settings.source_minutes,5);
     const extraGmail=event.cron===EXTRA_CRON&&env.ENABLE_EXTRA_GMAIL_SLOTS==='1'&&due(date,settings.gmail_minutes,10);
@@ -467,9 +550,11 @@ export default {
     } else if(event.cron==='30 18 * * *') {
       await reports(env,date,{scheduled:true});
       await env.DB.batch([
+        q(env,"DELETE FROM notifications WHERE created_at<?",new Date(date.getTime()-30*86400000).toISOString()),
         q(env,'DELETE FROM oauth_states WHERE expires_at<?',now()),
         q(env,"DELETE FROM quota_usage WHERE unit LIKE 'login:%' AND day<?",date.toISOString().slice(0,10)),
       ]);
     } else if((event.cron===GMAIL_CRON&&due(date,settings.gmail_minutes,1))||extraGmail) await gmailCycle(env,{slot:'gmail:'+date.toISOString().slice(0,16)});
+    await deliver(env);
   },
 };

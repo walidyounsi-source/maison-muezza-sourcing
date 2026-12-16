@@ -13,7 +13,7 @@ const secret='local-test-key-'.repeat(4);
 const BASE='http://localhost:3000';
 function environment() {
   const sqlite=new DatabaseSync(':memory:');
-  for(const file of ['0001_initial.sql','0002_delivery.sql','0003_discovery.sql','0004_sessions.sql','0010_operations.sql','0011_opportunity_score.sql']) {
+  for(const file of ['0001_initial.sql','0002_delivery.sql','0003_discovery.sql','0004_sessions.sql','0005_notifications.sql','0006_files.sql','0007_tracking.sql','0008_workflow.sql','0009_push.sql','0010_operations.sql','0011_opportunity_score.sql']) {
     sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
   const db={
@@ -23,7 +23,7 @@ function environment() {
         return {
           first(){return stmt.get(...args)??null;},
           all(){return {results:stmt.all(...args),meta:{}};},
-          run(){return {meta:stmt.run(...args)};},
+          async run(){return {meta:stmt.run(...args)};},
         };
       }};
     },
@@ -33,7 +33,7 @@ function environment() {
       catch(error){sqlite.exec('ROLLBACK');throw error;}
     },
   };
-  return {DB:db,APP_ORIGIN:BASE,SESSION_SECRET:secret,ADMIN_KEY:secret+'A',MANAGER_KEY:secret+'M',TOKEN_SECRET:secret+'T'};
+  return {DB:db,GMAIL_ACCOUNT:'mailbox@example.com',APP_ORIGIN:BASE,SESSION_SECRET:secret,ADMIN_KEY:secret+'A',MANAGER_KEY:secret+'M',TOKEN_SECRET:secret+'T'};
 }
 async function request(env,path,method='GET',body,cookie='',origin=BASE){
   const res=await app.fetch(new Request(BASE+'/api'+path,{method,headers:{'Content-Type':'application/json',Origin:origin,Cookie:cookie},
@@ -47,7 +47,7 @@ async function login(env,role='admin'){
 }
 const sample={name:'Entreprise test',legal_name:'Entreprise test SARL',country:'FR',category:'Grossiste',
   website:'https://supplier.example.com',email:'contact@supplier.example.com',published:true,brands:'Nuxe',
-  details:{contactEvidence:'https://supplier.example.com/contact',outreachBasis:'Activité pertinente et règles vérifiées'}};
+  details:{contactEvidence:'https://supplier.example.com/contact',outreachBasis:'Activité pertinente et règles vérifiées',products:'Coffrets Nuxe'}};
 
 test('CRM authentifié, accès inter-instance, CSRF, doublons, brouillons et exclusion',async()=>{
   const env=environment();
@@ -102,6 +102,7 @@ test('source autorisée, découverte, provenance, journal, repli et plafond',asy
   await run(env,'UPDATE search_strategies SET cooldown_until=NULL,last_at=NULL');
   assert.equal((await search(env,{slot:'slot-dedup'})).found,0);
   assert.equal(spy.mock.callCount(),3);
+  assert.equal((await row(env,"SELECT count(*) n FROM notifications WHERE route='/sourcing'")).n,8);
   assert.equal(await reserve(env,'isolated',1),true);
   assert.equal(await reserve(env,'isolated',1),false);
   const scheduledTime=Date.UTC(2026,11,13,18,30);
@@ -113,7 +114,7 @@ test('source autorisée, découverte, provenance, journal, repli et plafond',asy
 test('Gmail de test simulé, plafonds, synchronisation limitée aux fils CRM et suspension',async t=>{
   const env={...environment(),GMAIL_TEST_RECIPIENT:'test@example.com'};
   const cookie=await login(env);
-  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','wy.wailab@gmail.com',
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',
     await seal(env,{refresh:'fixture-token'}),now());
   const contacts=await request(env,'/suppliers','POST',sample,cookie);
   const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',contacts.data.id);
@@ -148,6 +149,319 @@ test('Gmail de test simulé, plafonds, synchronisation limitée aux fils CRM et 
   assert.equal(sends,1);
 });
 
+test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,8,10)});
+  const env=environment(), cookie=await login(env);
+  const post=(path,data={})=>request(env,path,'POST',data,cookie);
+  const get=path=>request(env,path,'GET',undefined,cookie);
+  assert.equal((await post('/session/gestion')).status,200);
+  assert.equal((await get('/session')).data.role,'manager');
+  assert.equal((await post('/gmail/connect')).status,403);
+  assert.equal((await post('/session/gestion')).status,403);
+  const id=(await post('/suppliers',sample)).data.id;
+  const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='review',sending_paused=0",now());
+  const parent=await queue(env,{supplier,content:{subject:'Demande',body:'Bonjour'}});
+  await run(env,"UPDATE outreach_queue SET status='sent',sent_at=?,gmail_thread='fil' WHERE id=?",now(),parent);
+  await run(env,"INSERT INTO email_threads(gmail_id,supplier_id,updated_at) VALUES ('fil',?,?)",id,now());
+  const sent=[];
+  t.mock.method(globalThis,'fetch',async (target,init)=>{
+    if(target.endsWith('/token'))return Response.json({access_token:'fixture'});
+    if(target.endsWith('/messages/send')){
+      sent.push(JSON.parse(init.body));
+      return Response.json({id:'answer',threadId:'fil'});
+    }
+    return Response.json({messages:[{id:'incoming',internalDate:String(Date.now()),payload:{mimeType:'text/plain',
+      headers:[{name:'From',value:sample.email}],body:{data:Buffer.from('Bonjour Prénom').toString('base64url')}}}]});
+  });
+  await post('/gmail/sync');
+  assert.equal((await get('/messages')).data.incoming[0].body,'Bonjour Prénom');
+  assert.equal((await get('/messages?box=unread')).data.list[0].body,'Bonjour Prénom');
+  const {draft}=(await post('/messages/draft',{supplier_id:id,reply:true,thread:'fil'})).data;
+  assert.equal(draft.parent_id,parent);
+  await gmailCycle(env);
+  assert.equal(sent.length,0);
+  assert.equal((await request(env,'/messages/draft','PATCH',{id:draft.id,body:'Merci !',action:'approve'},cookie)).status,200);
+  await gmailCycle(env);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].threadId,'fil');
+  const raw=Buffer.from(sent[0].raw,'base64url').toString();
+  const body=Buffer.from(raw.split('\r\n\r\n')[1],'base64').toString();
+  assert.match(body,/Merci ![\s\S]*Prénom - Co-founder de Maison Muezza$/);
+  assert.equal(body.split('Prénom').length,2);
+  const {events}=(await get('/notifications')).data;
+  assert.equal(events.filter(e=>e.route.endsWith('inbox')).length,1);
+  assert.match(events[0].title,/envoyé/);
+  assert.match(events[1].title,/À valider/);
+});
+
+test('Gestion télécharge et importe les pièces du fil CRM, sans accès aux autres messages',async t=>{
+  const env=environment(),cookie=await login(env,'manager');
+  const supplier=(await request(env,'/suppliers','POST',sample,cookie)).data.id;
+  await run(env,"INSERT INTO email_threads(gmail_id,supplier_id,updated_at) VALUES ('fil',?,?)",supplier,now());
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  const csv='name,price\nCreme,12',data=btoa(csv);
+  const mail={id:'incoming',threadId:'fil',payload:{headers:[{name:'From',value:sample.email}],
+    parts:[{mimeType:'text/plain',body:{data:btoa('Catalogue')}},{parts:[
+      {filename:'offres.csv',body:{size:csv.length,attachmentId:'part1'}},
+      {filename:'offres.csv',body:{size:csv.length,data}},
+      {filename:'test.exe',body:{size:2}},{filename:'lots.pdf',body:{size:9999999}}]}]}};
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target.endsWith('/token'))return Response.json({access_token:'fixture'});
+    if(target.includes('/threads/fil?'))return Response.json({messages:[mail]});
+    if(target.endsWith('/messages/incoming?format=full'))return Response.json(mail);
+    assert.ok(target.endsWith('/messages/incoming/attachments/part1'));
+    return Response.json({data});
+  });
+  for(let i=0;i<2;i++)assert.equal((await gmailCycle(env,{manual:true})).state,'Terminé');
+  const files=(await request(env,'/messages','GET',undefined,cookie)).data.files;
+  assert.equal(files.length,4);
+  assert.equal((await request(env,'/messages?box=inbox','GET',undefined,cookie)).data.files.length,4);
+  const load=(id,session=cookie)=>app.fetch(new Request(BASE+'/api/gmail/file',{method:'POST',
+    headers:{Origin:BASE,Cookie:session,'Content-Type':'application/json'},body:JSON.stringify({id})}),env);
+  assert.equal((await load('incoming')).status,404);
+  assert.equal((await load(files[0].id,'')).status,401);
+  for(const file of files){
+    const res=await load(file.id);
+    if(file.name.endsWith('csv')){
+      assert.match(res.headers.get('Content-Disposition'),/^attachment/);
+      assert.equal(await res.text(),csv);
+    }else assert.equal(res.status,file.name.endsWith('pdf')?413:415);
+  }
+  const doc=files.find(f=>f.name.endsWith('csv')).id;
+  const save=()=>request(env,'/catalogues','POST',{document_id:doc,import_file:true,offset:0,final:true,
+    excerpt:csv,records:[{name:'Creme',unit_price:12}]},cookie);
+  assert.equal((await save()).status,200);
+  assert.equal((await save()).status,409);
+  const catalogue=(await request(env,'/catalogues','GET',undefined,cookie)).data;
+  assert.equal(catalogue.quotations[0].supplier_id,supplier);
+  mail.threadId='autre';
+  assert.equal((await load(doc)).status,409);
+});
+
+test('Les cycles alternent les activités et adaptent la page aux résultats et aux favoris',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,8,7)});
+  const env={...environment(),ENABLE_FR_REGISTRY:'1'},queries=[];
+  await run(env,"UPDATE search_strategies SET active=0 WHERE id='fr-lots'");
+  t.mock.method(globalThis,'fetch',async target=>{
+    const params=new URL(target).searchParams;
+    queries.push(Object.fromEntries(params));
+    return Response.json({total_pages:8,results:[{siren:String(111111110+queries.length),
+      nom_complet:'Test '+queries.length,activite_principale:params.get('activite_principale')}]});
+  });
+  for(let i=0;i<4;i++){
+    if(i===2)await run(env,'UPDATE suppliers SET favorite=1');
+    assert.equal((await search(env,{slot:'cycle-'+i})).found,1);
+    t.mock.timers.tick((i%2?16:8)*3600000);
+  }
+  assert.notEqual(queries[0].activite_principale,queries[1].activite_principale);
+  assert.deepEqual(queries.map(q=>q.page),['1','1','2','2']);
+  assert.equal((await row(env,'SELECT count(*) n FROM outreach_queue')).n,0);
+});
+
+test('Recherche avec limitation française, relais nordique et suivi Gestion',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,8,7)});
+  const env={...environment(),ENABLE_FR_REGISTRY:'1',ENABLE_EU_REGISTRY:'1'};
+  const cookie=await login(env,'manager');
+  const hits=[];
+  t.mock.method(globalThis,'fetch',async target=>{
+    const host=new URL(target).hostname;
+    hits.push(host);
+    if(host==='recherche-entreprises.api.gouv.fr')return new Response('Pause',{status:429,headers:{'retry-after':'90'}});
+    if(host==='data.brreg.no')return Response.json({page:{totalPages:3},_embedded:{enheter:[
+      {navn:'Test AS',organisasjonsnummer:'123456789',organisasjonsform:{kode:'AS'},naeringskode1:{kode:'46.450'}},
+      {navn:'Faillite AS',organisasjonsnummer:'223456789',organisasjonsform:{kode:'AS'},naeringskode1:{kode:'46.450'},konkurs:true}]}});
+    assert.equal(host,'avoindata.prh.fi');
+    return Response.json({totalResults:40,companies:[{businessId:{value:'1234567-8'},names:[{type:'1',name:'Test Oy'}],
+      companyForms:[{type:'16'}],mainBusinessLine:{type:'46450'},status:'2',tradeRegisterStatus:'1'}]});
+  });
+  const result=await search(env,{manual:true});
+  assert.equal(result.found,1);
+  assert.equal(hits[0],'recherche-entreprises.api.gouv.fr');
+  assert.equal(result.state,'Terminé');
+  const again=await search(env,{manual:true});
+  assert.equal(again.found,1);
+  assert.ok(hits.includes('data.brreg.no')&&hits.includes('avoindata.prh.fi'));
+  const links=(await request(env,'/sourcing/evidence?q=NO','GET',undefined,cookie)).data;
+  assert.equal(links.length,1);
+  assert.equal(links[0].name,'Test AS');
+  assert.equal(links[0].published,0);
+  assert.equal((await request(env,'/sourcing/evidence')).status,401);
+  assert.equal((await row(env,'SELECT count(*) n FROM outreach_queue')).n,0);
+});
+
+test('Bascule réversible uniquement pour une session Admin authentifiée',async()=>{
+  const env=environment(),admin=await login(env),manager=await login(env,'manager');
+  const post=(path,cookie)=>request(env,path,'POST',{},cookie);
+  assert.equal((await post('/session/admin',manager)).status,403);
+  assert.equal((await post('/session/gestion',admin)).status,200);
+  assert.equal((await post('/gmail/connect',admin)).status,403);
+  assert.equal((await request(env,'/session','GET',undefined,admin)).data.canReturn,true);
+  assert.equal((await post('/session/admin',admin)).status,200);
+  assert.equal((await request(env,'/session','GET',undefined,admin)).data.role,'admin');
+  assert.equal((await post('/session/admin',manager)).status,403);
+});
+
+test('Premier contact immédiat sur fiche éligible, pause pendant édition et validation',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,8,10)});
+  const env=environment(),cookie=await login(env,'manager');
+  const pending=[],sends=[];
+  const create=(input)=>app.fetch(new Request(BASE+'/api/suppliers',{method:'POST',
+    headers:{Origin:BASE,Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify(input)}),env,
+    {waitUntil(p){pending.push(p);}});
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='automatic',sending_paused=0",now());
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target.endsWith('/token'))return Response.json({access_token:'fixture'});
+    if(target.endsWith('/messages/send')){
+      sends.push(target);return Response.json({id:'m'+sends.length,threadId:'t'+sends.length});
+    }
+    return Response.json({messages:[]});
+  });
+  assert.equal((await create(sample)).status,200);
+  await Promise.all(pending);
+  assert.equal(sends.length,1);
+  const extra={...sample,legal_name:'Autre SARL',website:'https://autre.example',email:'info@autre.example'};
+  await run(env,"UPDATE settings SET mode='review'");
+  assert.equal((await create(extra)).status,200);
+  const draft=await row(env,"SELECT * FROM outreach_queue WHERE status='draft'");
+  const change=(action,body)=>request(env,'/messages/draft','PATCH',{id:draft.id,action,body},cookie);
+  assert.equal((await change('hold')).status,200);
+  assert.equal((await change('save','Contenu corrigé')).status,200);
+  await run(env,"UPDATE settings SET mode='automatic'");
+  await gmailCycle(env);
+  assert.equal(sends.length,1);
+  assert.equal((await change('approve')).status,200);
+  await gmailCycle(env);
+  assert.equal(sends.length,2);
+  assert.equal((await change('hold')).status,409);
+  await create({...extra,legal_name:'Sans preuve',website:'',email:'info@trois.example',published:false});
+  assert.equal((await row(env,'SELECT count(*) n FROM outreach_queue')).n,2);
+});
+
+test('Veille continue, marques premium et coréennes',async()=>{
+  const env=environment();
+  const {nextSearch}=await import('../worker/overview.js');
+  const settings=await row(env,'SELECT * FROM settings');
+  assert.equal(nextSearch(settings,new Date('2026-06-08T22:17:00Z')),'2026-06-08T22:30:00.000Z');
+  assert.equal(nextSearch({...settings,automation_paused:1}),null);
+  assert.equal((await row(env,"SELECT count(*) n FROM brands WHERE active=1 AND priority=1 AND name IN ('La Mer','SkinCeuticals','Beauty of Joseon','Sulwhasoo')")).n,4);
+});
+
+test('Compteurs fournisseurs et messagerie paginée, messages internes séparés',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,8,22,30)});
+  const env=environment(),cookie=await login(env,'manager');
+  const get=async path=>{
+    const response=await request(env,path,'GET',undefined,cookie);
+    assert.equal(response.status,200);
+    return response.data;
+  };
+  await run(env,"UPDATE settings SET mode='automatic'");
+  const id=(await request(env,'/suppliers','POST',{...sample,status:'À vérifier'},cookie)).data.id;
+  assert.equal((await get('/dashboard')).counts.queued,0);
+  for(let n=0;n<2;n++)assert.equal((await request(env,'/suppliers/'+id,'PATCH',{status:'À contacter'},cookie)).status,200);
+  assert.equal((await get('/dashboard')).counts.queued,1);
+  const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
+  const content={subject:'Conditions pro',body:'Bonjour'};
+  for(let n=0;n<103;n++)await queue(env,{supplier,kind:'reply',content});
+  await queue(env,{kind:'test',recipient:'test@example.com',content});
+  await run(env,"UPDATE outreach_queue SET status='sent',sent_at=?,dispatch_day='2026-06-09' WHERE kind<>'initial'",now());
+  await queue(env,{supplier,kind:'reply',content});
+  const counts=(await get('/dashboard')).counts;
+  assert.deepEqual([counts.sent,counts.today,counts.used_total,counts.review,counts.queued],[103,103,104,1,1]);
+  const sent=await get('/messages?box=sent&q=CONDITIONS');
+  assert.equal(sent.list.length,25);
+  assert.equal(sent.more,true);
+  assert.deepEqual(sent.counts,counts);
+  assert.equal((await get('/messages?box=sent&offset=100&supplier='+id)).list.length,3);
+  assert.equal((await get('/messages?box=sent&q=introuvable')).list.length,0);
+  assert.equal((await get('/messages?box=internal')).list[0].kind,'test');
+  assert.equal((await get('/messages?box=review')).list[0].kind,'reply');
+  assert.equal((await get('/messages?box=queued')).list[0].kind,'initial');
+});
+
+test('Web Push authentifié, test chiffré, suivi des adresses et expiration',async t=>{
+  const env=environment(),cookie=await login(env,'manager');
+  const push=(action,subscription)=>request(env,'/push','POST',{action,subscription},cookie);
+  assert.equal((await request(env,'/push','POST',{action:'key'})).status,401);
+  const key=(await push('key')).data.key;
+  assert.equal(key.length,87);
+  assert.equal((await push('key')).data.key,key);
+  const subscription={endpoint:'https://web.push.apple.com/abc',keys:{auth:Buffer.alloc(16,3).toString('base64url'),p256dh:key}};
+  assert.equal((await push('subscribe',{...subscription,endpoint:'https://web.push.apple.com.example.org/test'})).status,400);
+  const {deliver}=await import('../worker/push.js');
+  let status=201,calls=0;
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    assert.equal(url,subscription.endpoint);
+    assert.equal(init.redirect,'manual');
+    assert.match(init.headers.authorization,/vapid/i);
+    assert.ok(init.body.byteLength>85);
+    calls++;
+    return new Response('',{status});
+  });
+  assert.equal((await push('subscribe',subscription)).data.active,true);
+  assert.equal(calls,1);
+  const {data:{id}}=await request(env,'/suppliers','POST',{name:'Contact',country:'FR',status:'À vérifier',details:{contactSearch:'pending'}},cookie);
+  assert.equal((await row(env,'SELECT count(*) n FROM notifications')).n,0);
+  for(let i=0;i<2;i++)await run(env,"UPDATE suppliers SET details=json_set(details,'$.contactSearch','missing') WHERE id=?",id);
+  assert.equal((await row(env,'SELECT count(*) n FROM notifications')).n,1);
+  await deliver(env);await deliver(env);
+  assert.equal(calls,2);
+  await run(env,"INSERT INTO notifications(title,route) VALUES('Réponse reçue','/messagerie?vue=inbox')");
+  status=503;
+  await deliver(env);
+  status=410;
+  await deliver(env);
+  assert.equal(calls,4);
+  assert.equal((await push('status',subscription)).data.active,false);
+});
+
+test('Passage à contacter sans preuve, puis fiche vérifiée en horaire ouvré',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,8,10)});
+  const env=environment(),cookie=await login(env,'manager'),pending=[],sent=[];
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='automatic',sending_paused=0",now());
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target.endsWith('/token'))return Response.json({access_token:'fixture'});
+    assert.ok(target.endsWith('/messages/send'));
+    sent.push(target);
+    return Response.json({id:'m1',threadId:'t1'});
+  });
+  const {data:{id}}=await request(env,'/suppliers','POST',{name:sample.name,country:'FR',status:'À vérifier'},cookie);
+  await request(env,'/suppliers/'+id,'PATCH',{status:'À contacter'},cookie);
+  assert.equal((await row(env,"SELECT json_extract(details,'$.contactSearch') state FROM suppliers")).state,'pending');
+  assert.equal((await row(env,'SELECT count(*) n FROM outreach_queue')).n,0);
+  for(let i=0;i<2;i++){
+    const response=await app.fetch(new Request(BASE+'/api/suppliers/'+id,{method:'PATCH',
+      headers:{Origin:BASE,Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({...sample,status:'À contacter'})}),env,{waitUntil(p){pending.push(p);}});
+    assert.equal(response.status,200);
+    await Promise.all(pending);
+  }
+  assert.equal(sent.length,1);
+});
+
+test('Estimation du premier contact avec file, week-end, heure d’été, plafond et pause',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,2,27,17,5)});
+  const env=environment(),cookie=await login(env,'manager');
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='automatic',sending_paused=0",now());
+  const create=async data=>(await request(env,'/suppliers','POST',data,cookie)).data.id;
+  const forecast=async id=>(await request(env,'/suppliers/'+id,'GET',undefined,cookie)).data.estimate;
+  const id=await create(sample);
+  t.mock.timers.tick(1000);
+  const other=await create({...sample,name:'Autre',website:'https://autre.example',legal_name:'Autre',email:'pro@autre.example'});
+  assert.equal((await forecast(id)).at,'2026-03-30T07:01:00.000Z');
+  assert.equal((await forecast(other)).at,'2026-03-30T07:16:00.000Z');
+  await run(env,'UPDATE settings SET max_new=1');
+  assert.equal((await forecast(other)).at,'2026-03-31T07:01:00.000Z');
+  await run(env,'UPDATE outreach_queue SET held=1 WHERE supplier_id=?',id);
+  assert.equal(await forecast(id),null);
+  assert.equal((await forecast(other)).at,'2026-03-30T07:01:00.000Z');
+  await run(env,'UPDATE settings SET sending_paused=1');
+  assert.equal(await forecast(other),null);
+});
+
 test('les créneaux de quinze minutes sont idempotents et exposent les quotas configurés',async ()=>{
   const env=environment(),cookie=await login(env);
   const scheduledTime=Date.UTC(2026,11,13,8,15);
@@ -171,7 +485,7 @@ test('la simulation bloque le test Gmail et une hausse nécessite une revue expl
   const cookie=await login(env);
   const fetchSpy=t.mock.method(globalThis,'fetch',()=>{throw new Error('appel réseau inattendu');});
   const settings=body=>request(env,'/settings','POST',body,cookie);
-  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','wy.wailab@gmail.com',
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)',env.GMAIL_ACCOUNT,
     await seal(env,{refresh:'fixture-token'}),now());
   await run(env,'UPDATE settings SET gmail_test_at=? WHERE id=1',now());
   assert.equal((await settings({action:'simulation',enabled:true})).status,200);
@@ -212,9 +526,9 @@ test('un premier envoi automatique exige des pièces de qualification et respect
   const input={...sample,registry:'123456789',status:'À contacter',details:{...sample.details,products:'Coffrets Nuxe'}};
   const {data}=await request(env,'/suppliers','POST',input,cookie);
   const weak={...input,name:'Entreprise sans catalogue',legal_name:'Entreprise sans catalogue SAS',registry:'987654321',
-    website:'https://weak.example.com',email:'contact@weak.example.com',details:{...sample.details,contactEvidence:'https://weak.example.com/contact'}};
+    website:'https://weak.example.com',email:'contact@weak.example.com',details:{...sample.details,contactEvidence:'https://weak.example.com/contact',products:''}};
   const other=await request(env,'/suppliers','POST',weak,cookie);
-  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','wy.wailab@gmail.com',
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)',env.GMAIL_ACCOUNT,
     await seal(env,{refresh:'fixture-token'}),now());
   await run(env,"UPDATE settings SET gmail_test_at=?,mode='automatic',sending_paused=0 WHERE id=1",now());
   await run(env,"INSERT INTO compliance_checks VALUES ('supplier',?,'Authenticité','risk','À vérifier',?)",data.id,now());

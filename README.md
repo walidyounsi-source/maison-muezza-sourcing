@@ -1,6 +1,6 @@
 # Muezza Sourcing
 
-**Branche de validation locale.** L’instance Cloudflare active utilise un code et des migrations plus récents que ceux disponibles dans Git. L’intégration de cette branche nécessite la récupération de cette version. [Audit](docs/OPERATIONS.md#écart-entre-git-et-production)
+**Intégration locale.** Le code récupéré du déploiement Cloudflare du 15 décembre est la base de cette branche. Les optimisations se valident avec les onze migrations. [État du projet](PROJECT_STATUS.md)
 
 
 Application de sourcing cosmétique de Maison Muezza. Developed by WAi Lab.
@@ -67,3 +67,5 @@ Les connecteurs externes, les tâches Cloudflare hébergées et l’envoi Gmail 
 Les paramètres pilotent le sourcing, la messagerie et les paliers d’envoi. Vérifiez les limites de l’offre gratuite, les prérequis Gmail et la cadence effective avant toute mise en service. [Audit d’exploitation](docs/OPERATIONS.md)
 
 Pour reprendre la version Cloudflare et vérifier le déploiement, consulter le [dossier de reprise](docs/REPRISE_PRODUCTION.md). Le [guide des sources commerciales](docs/SOURCES_COMMERCIALES.md) documente les parcours manuels et les autorisations requises.
+
+[Où reprendre et où valider entre GitHub, Codex et Cloudflare](docs/PILOTAGE.md).

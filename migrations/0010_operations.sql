@@ -11,6 +11,6 @@ CREATE TABLE source_backoff (host TEXT PRIMARY KEY, until_at TEXT NOT NULL);
 CREATE INDEX outreach_dispatch_day ON outreach_queue(dispatch_day);
 ALTER TABLE email_threads ADD COLUMN history_id TEXT;
 CREATE TABLE source_robots (host TEXT PRIMARY KEY, body TEXT NOT NULL, expires_at TEXT NOT NULL);
-ALTER TABLE search_queries ADD COLUMN next_page INTEGER;
 ALTER TABLE search_strategies ADD COLUMN country TEXT NOT NULL DEFAULT '';
-UPDATE search_strategies SET country='FR' WHERE kind='registry';
+UPDATE search_strategies SET country=CASE id WHEN 'no-beauty' THEN 'NO' WHEN 'fi-beauty' THEN 'FI' ELSE 'FR' END
+WHERE kind='registry';

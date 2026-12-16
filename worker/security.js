@@ -38,6 +38,8 @@ export async function session(env,request) {
     const value=JSON.parse(decode(claims));
     if(value.exp<=Date.now()||!['admin','manager'].includes(value.role)) return null;
     const record=await row(env,'SELECT actor FROM sessions WHERE id=? AND expires_at>?',await sha64(value.nonce),new Date().toISOString());
+    // Only the signed original admin session can switch back without a new key.
+    if(record?.actor==='manager' && value.role==='admin') return {...value,role:'manager',canReturn:true};
     return record?.actor===value.role?value:null;
   } catch {return null;}
 }

@@ -1,6 +1,6 @@
 # Hébergement, D1, planification et iPhone
 
-**Instance existante.** Cette branche part d’un état antérieur à la production. Récupérez d’abord le code et les migrations utilisés par l’instance active, puis portez les changements sur cette version avant d’utiliser ce guide. [Écart relevé dans l’audit](OPERATIONS.md#écart-entre-git-et-production)
+**Instance existante.** Utiliser le plan de [validation et reprise](REPRISE_PRODUCTION.md). Vérifier sur une copie de D1 puis attendre la validation de la publication. Les instructions de création de base ci-dessous concernent une nouvelle installation.
 
 
 Ce guide prépare l’installation. Effectuer un déploiement uniquement sur autorisation du propriétaire du projet.
@@ -22,6 +22,8 @@ Les déclencheurs dans `wrangler.jsonc` sont en UTC.
 | --- | --- |
 | `*/15 * * * *` | Vérification des créneaux de sourcing toutes les 15 min UTC. |
 | `1,16,31,46 * * * *` | Préparation de brouillons, lecture des fils Gmail CRM, relances et envoi autorisé. |
+| `*/5 * * * *` | Livraison des notifications push. |
+| `5,10,20,25,35,40,50,55 * * * *` | Créneaux supplémentaires conditionnés par les variables d’activation. |
 | `30 18 * * *` | Rapport glissant 24 h, rapport glissant 7 j le dimanche, nettoyage de l’état OAuth et des compteurs de connexion anciens. |
 
 Les envois fournisseurs utilisent les horaires locaux du destinataire et les plafonds journaliers calculés sur l’heure de Paris. Les tests et rapports internes partagent le plafond d’e-mails. Le toggle de suspension des envois prend effet avant un nouvel appel Gmail. Un appel déjà transmis à Gmail ne peut pas être rappelé par l’application.

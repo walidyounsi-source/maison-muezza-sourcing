@@ -1,54 +1,110 @@
-import { useState } from 'react';
+import { GmailFile } from './commercial';
+import { useEffect, useState } from 'react';
 import { CirclePause, Mail, RefreshCw } from 'lucide-react';
+import { api, Badge, type Data, deliveryReady, Empty, Filter, Feedback, Field, Form, formatDate, Loading, Modal, PageHead, Section, Select, statusTone, useAction, useData } from './ui';
 import {BudgetStatus,demoQuota,QuotaCards} from './quotas';
-import { api, Area, Badge, type Data, Empty, Feedback, Field, Form, formatDate, Loading, Modal, PageHead, Section, Select, statusTone, useAction, useData } from './ui';
 
 const statuses:Record<string,string>={draft:'Brouillon',approved:'Validé',sent:'Envoyé',cancelled:'Annulé',uncertain:'À vérifier',sending:'En cours'};
-export function Messaging({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boolean;navigate:(p:string)=>void}){
-  const r=useData('/messages',!isDemo),a=useAction();
-  const [tab,setTab]=useState('Brouillons'),[edit,setEdit]=useState<Data|null>(null);
-  const data=isDemo?{outgoing:[],incoming:[]}:r.data;
-  const tabs=['Brouillons','Envoyés','Réponses','Incidents'];
-  const list=tab==='Réponses'?data?.incoming:data?.outgoing.filter((m:Data)=>
-    tab==='Brouillons'?['draft','approved'].includes(m.status):tab==='Envoyés'?m.status==='sent':['uncertain','sending','cancelled'].includes(m.status));
+const tabs:Record<string,string>={inbox:'Réponses',drafts:'Brouillons',sent:'Envoyés',incidents:'Incidents',internal:'Internes'};
+export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:string|null;supplier:string;isDemo:boolean;isAdmin:boolean;navigate:(p:string)=>void}){
+  const [tab,setTab]=useState(initial&&([...Object.keys(tabs),'unread','queued','review'].includes(initial))?initial:'drafts');
+  const [edit,setEdit]=useState<Data|null>(null),[query,setQuery]=useState(''),[search,setSearch]=useState(''),[page,setPage]=useState(0);
+  useEffect(()=>{
+    const timer=setTimeout(()=>setSearch(query.trim()),250);
+    return ()=>clearTimeout(timer);
+  },[query]);
+  const group=['queued','review'].includes(tab)?'drafts':tab==='unread'?'inbox':tab;
+  function switchTab(box:string){setTab(box);setPage(0);}
+  const params=new URLSearchParams({box:tab,q:search,supplier,offset:String(25*page)});
+  const r=useData('/messages?'+params,!isDemo,30000),a=useAction();
+  const data:Data|undefined=isDemo?{list:[],counts:{}}:r.data;
+  const d=data?.delivery;
+  const ready=deliveryReady(d);
+  const automatic=(m:Data)=>d?.mode==='automatic'&&!m.held&&['initial','follow7','follow21'].includes(m.kind);
+  function change(m:Data,action:string,fields={}){
+    if(action==='cancel'&&!confirm('Annuler définitivement ce message ?'))return;
+    void a.act(async()=>{
+      const result=await api('/messages/draft','PATCH',{id:m.id,version:m.updated_at,action,...fields});
+      if(action==='save'&&tab==='queued')switchTab('review');
+      setEdit(action==='hold'?result.draft:null);
+      r.refresh();
+    },action==='hold'?'':action==='save'?'Brouillon enregistré. Envoi en pause.':action==='cancel'?'Message annulé.':
+       ready?'Envoi programmé au prochain créneau autorisé.':'Message validé. Envoi en attente de reprise.');
+  }
+  const list=data?.list;
+  const counts=data?.counts;
   return <>
-    <PageHead title="Messagerie" subtitle="Préparez vos demandes, validez vos messages et suivez les conversations Gmail liées au sourcing." actions={<>
+    <PageHead title="Messagerie" subtitle="Retrouvez les échanges fournisseurs. Les rapports et tests sont dans Internes." actions={<>
       <button className="btn" disabled={isDemo||a.busy} onClick={()=>void a.act(async()=>{
         const result=await api('/gmail/sync','POST',{});r.refresh();
-        if(result?.state==='Erreur')throw new Error(result.detail);
+        if(result?.state!=='Terminé'||!d?.connected)throw new Error(result?.detail||'Synchronisation suspendue ou indisponible.');
       },'Synchronisation terminée.')}><RefreshCw size={16}/> Synchroniser</button>
       <button className="btn" onClick={()=>navigate('/parametres?section=gmail')}>Paramètres Gmail</button>
     </>}/>
     <Feedback error={r.error||a.error} notice={a.notice}/>
-    <div className="tabs">{tabs.map(v=><button key={v} className={v===tab?'active':''} onClick={()=>setTab(v)}>{v}</button>)}</div>
+    <div className="tabs mail-tabs">{Object.entries(tabs).map(([v,label])=><button key={v} className={v===group?'active':''} onClick={()=>switchTab(v)}>{label} <b>{counts?.[v]??'–'}</b></button>)}</div>
+    <div className="toolbar">
+      <Filter value={query} change={v=>{setQuery(v);setPage(0);}} placeholder="Fournisseur, adresse ou objet"/>
+      {query&&<button className="btn quiet" onClick={()=>{setQuery('');setPage(0);}}>Effacer</button>}
+      {supplier&&<button className="btn" onClick={()=>navigate('/messagerie?vue='+tab)}>Retirer le filtre fournisseur ×</button>}
+      {group==='inbox'&&<button className="btn" aria-pressed={tab==='unread'} onClick={()=>switchTab(tab==='unread'?'inbox':'unread')}>Non lues · {counts?.unread??0}</button>}
+      {group==='drafts'&&<div className="segmented">{[['drafts','Tous'],['review','À valider'],['queued','En file']].map(([key,label])=>
+        <button key={key} className={key===tab?'active':''} onClick={()=>switchTab(key)}>{label} {counts?.[key]}</button>)}</div>}
+    </div>
+    {(supplier||query)&&<small>Les compteurs indiquent les totaux avant filtrage.</small>}
+    {d&&<p className="mail-meta">{!d.connected?'Gmail déconnecté. Contactez l’administrateur.':!ready?'Envois suspendus. Les messages validés restent en attente.':
+      tab==='sent'?counts.sent+' e-mails fournisseurs envoyés au total · '+counts.today+' aujourd’hui (Paris)':
+      group==='inbox'?'Dernière vérification Gmail · '+formatDate(d.gmail_checked_at,true):
+      group==='drafts'?'Les messages en file partent automatiquement selon les horaires et plafonds. Modifier suspend l’envoi.':''}</p>}
     {!data?<Loading/>:!list?.length?<div className="panel"><Empty icon={<Mail size={22}/>}>Aucun message dans cette vue.</Empty></div>:
       <div className="stack">{list.map((m:Data)=><Section key={m.id||m.gmail_id} title={m.subject||'Sans objet'}
-        action={<Badge tone={statusTone(m.status)}>{m.classification||statuses[m.status]||m.status}</Badge>}>
-        <div className="padded stack"><small>{m.supplier||'Maison Muezza'} · {m.recipient||m.sender} · {formatDate(m.received_at||m.created_at,true)}</small>
-          <details className="record"><summary>Lire le message</summary><p className="message-body">{m.body}</p></details>
+        action={<Badge tone={statusTone(m.status)}>{(m.classification&&!m.reviewed?'Non lu · ':'')+(m.classification||(m.held?'En pause':m.status==='approved'||m.status==='draft'&&automatic(m)?(ready?'Programmé':'En attente'):statuses[m.status]||m.status))}</Badge>}>
+        <div className="padded stack"><small>{m.supplier||'Maison Muezza'} · {m.recipient||m.sender} · {formatDate(m.received_at||m.sent_at||m.created_at,true)}</small>
+          {group==='drafts'?<p className="message-body draft-preview">{m.body}</p>:<details className="record"><summary>Lire le message</summary><p className="message-body">{m.body}</p></details>}
+          {m.gmail_id&&data.files?.filter((file:Data)=>file.message_id===m.gmail_id).map((file:Data)=>
+            <GmailFile key={file.id} file={file} refresh={r.refresh}/>)}
           {m.error&&<span className="muted">{m.error}</span>}
           <div className="page-actions">
-            {['draft','approved'].includes(m.status)&&<button className="btn" onClick={()=>setEdit(m)}>Relire le brouillon</button>}
+            {group==='drafts'&&<>
+              {m.status==='draft'&&!automatic(m)&&<button className="btn primary" disabled={a.busy} onClick={()=>change(m,'approve')}>Valider l’envoi</button>}
+              <button className="btn" disabled={a.busy} onClick={()=>change(m,'hold')}>Modifier</button>
+              <button className="btn quiet" disabled={a.busy} onClick={()=>change(m,'cancel')}>Annuler l’envoi</button>
+            </>}
             {m.classification&&<>
-              <button className="btn" onClick={()=>void a.act(async()=>{await api('/messages/draft','POST',{supplier_id:m.supplier_id,reply:true,thread:m.gmail_thread});r.refresh();setTab('Brouillons');},'Réponse préparée.')}>Préparer une réponse</button>
+              <button className="btn primary" disabled={a.busy} onClick={()=>void a.act(async()=>{
+                const result=await api('/messages/draft','POST',{supplier_id:m.supplier_id,reply:true,thread:m.gmail_thread});
+                setEdit(result.draft);r.refresh();switchTab('drafts');setQuery('');
+              })}>Répondre</button>
               {!m.reviewed&&<button className="btn" onClick={()=>void a.act(async()=>{await api('/messages/review','POST',{id:m.gmail_id});r.refresh();})}>Marquer comme lu</button>}
             </>}
+            {m.supplier_id&&<button className="btn quiet" onClick={()=>navigate('/fournisseurs/'+m.supplier_id)}>Voir la fiche</button>}
             {isAdmin&&['sending','uncertain'].includes(m.status)&&<button className="btn danger" onClick={()=>void a.act(async()=>{
               if(!confirm('Avez-vous vérifié la boîte Envoyés et souhaitez-vous clôturer sans relancer cet envoi ?'))return;
               await api('/messages/draft','PATCH',{id:m.id,action:'confirm-without-retry',authorized:true});r.refresh();
             })}>Clôturer après vérification</button>}
           </div>
         </div></Section>)}</div>}
-    {edit&&<Modal title="Relire le brouillon" close={()=>setEdit(null)}>
+    {(page>0||data?.more)&&<div className="page-actions pagination">
+      <button className="btn" disabled={!page} onClick={()=>setPage(page-1)}>Précédent</button> Page {page+1}
+      <button className="btn" disabled={!data?.more} onClick={()=>setPage(page+1)}>Suivant</button>
+    </div>}
+    {edit&&<Modal title="Modifier le message"  close={()=>setEdit(null)}>
       <Feedback error={a.error}/>
-      <Form label="Enregistrer" busy={a.busy} onSubmit={form=>void a.act(async()=>{
-        await api('/messages/draft','PATCH',{id:edit.id,...Object.fromEntries(form)});r.refresh();setEdit(null);
-      },'Brouillon mis à jour.')}>
+      <p>À {edit.recipient}</p>
+      <p className="muted">L’envoi reste en pause jusqu’à validation. La signature est automatique.</p>
+      <form className="form" onSubmit={event=>{
+        event.preventDefault();
+        const action=(event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')||'save';
+        change(edit,action,Object.fromEntries(new FormData(event.currentTarget)));
+      }}>
         <Field label="Objet" name="subject" value={edit.subject} required/>
-        <Area label="Message" name="body" value={edit.body}/>
-        <Select label="Action" name="action"><option value="save">Garder en brouillon</option>
-          <option value="approve">Valider pour envoi selon le mode et les plafonds</option><option value="cancel">Annuler le message</option></Select>
-      </Form>
+        <label className="field">Message<textarea name="body" rows={12} required maxLength={8000}
+          defaultValue={edit.body.replace(/\s*Prénom - Co-founder de Maison Muezza\s*$/,'')}/></label>
+        <div className="page-actions">
+          <button type="submit" className="btn" value="save" disabled={a.busy}>Enregistrer le brouillon</button>
+          <button type="submit" className="btn primary" value="approve" disabled={a.busy}>Valider l’envoi</button>
+        </div>
+      </form>
     </Modal>}
   </>;
 }
@@ -57,7 +113,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
   const [tab,setTab]=useState(initial||'pilotage');
   const r=useData('/settings',!isDemo),a=useAction();
   const system=useData('/settings/system',!isDemo&&['systeme','quotas'].includes(tab));
-  const value=isDemo?{settings:{mode:'manual',cycles:2,max_new:5,max_mail:10,signature:'L’équipe Maison Muezza',countries:'FR,BE,DE,IT,ES',
+  const value=isDemo?{settings:{mode:'manual',cycles:2,max_new:5,max_mail:10,signature:'Prénom - Co-founder de Maison Muezza',countries:'FR,BE,DE,IT,ES',
     sending_paused:1,automation_paused:0},configured:false,connected:false,suppression:[],allowedSources:[],audit:[]}:r.data;
   if(!value)return r.error?<Feedback error={r.error}/>:<Loading/>;
   const s=value.settings;
@@ -89,7 +145,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
           <Field label="Recherches de fournisseurs par jour" name="source_limit" type="number" value={s.source_limit??300} min={1} max={1000} required/>
           <Field label="Opérations de messagerie par jour" name="gmail_limit" type="number" value={s.gmail_limit??1000} min={1} max={1000} required/>
         </div>
-        <Area label="Signature" name="signature" value={s.signature}/>
+        <p>Signature automatique · Prénom - Co-founder de Maison Muezza</p>
       </Form></div>
     </Section>}
     {tab==='pilotage'&&<div className="spaced"><Section title="Qualification pour la prospection">
@@ -99,7 +155,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
     </Section></div>}
     {tab==='gmail'&&<div className="split">
       <Section title="Compte Maison Muezza" action={<Badge tone={value.connected?'green':'neutral'}>{value.connected?'Connecté':'Déconnecté'}</Badge>}>
-        <div className="padded stack"><strong>wy.wailab@gmail.com</strong>
+        <div className="padded stack"><strong>Compte Gmail autorisé</strong>
           <p className="muted">{value.configured?'Identifiants OAuth configurés.':'Identifiants OAuth à renseigner dans les secrets du Worker.'}</p>
           <p className="muted">Test vérifié : {formatDate(s.gmail_test_at,true)} · Dernière synchronisation : {formatDate(s.gmail_checked_at,true)}</p>
           <div className="page-actions">
@@ -139,7 +195,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
       <div className="split spaced">
         <Section title="Limites des services"><div className="padded stack">
           <strong><BudgetStatus demo={isDemo}/></strong>
-          {system.data&&<p>Sourcing · plafond configuré de {system.data.capacity.sourceLimit} requêtes par jour, capacité planifiée maximale de {system.data.capacity.scheduledSourceRequests} requêtes sur {system.data.capacity.sourceSlots} créneaux. Le cache et la disponibilité des sources réduisent le volume réel.</p>}
+          {system.data&&<p>Sourcing · plafond configuré de {system.data.capacity.sourceLimit} requêtes par jour, jusqu’à {system.data.capacity.productiveSourceRequests} requêtes sur {system.data.capacity.sourceSlots} créneaux hors repli. Les tentatives de repli restent comprises dans le plafond.</p>}
           {system.data&&<p>Envois · au plus {system.data.capacity.sendsPerLocalWindow} créneaux utilisables sur une fenêtre locale de huit heures, selon le mode et le plafond actifs.</p>}
           <p>Workers Free · 100 000 requêtes dynamiques par jour. D1 Free · 5 millions de lignes lues et 100 000 lignes écrites par jour.</p>
           <p>Gmail API · 15 000 unités de quota par minute et par utilisateur. Les limites d’envoi de la boîte Gmail s’appliquent séparément.</p>

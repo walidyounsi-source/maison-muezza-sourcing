@@ -4,7 +4,7 @@ Activer chaque source seulement si l’accès automatisé et la réutilisation p
 
 | Source | Usage |
 | --- | --- |
-| [Annuaire des Entreprises](https://www.data.gouv.fr/dataservices/api-recherche-dentreprises/) | Découverte en France sur les codes d’activité 46.45Z, 46.46Z et 20.42Z. Activer via `ENABLE_FR_REGISTRY=1`. |
+| [Annuaire des Entreprises](https://www.data.gouv.fr/dataservices/api-recherche-dentreprises/) | Découverte en France sur les codes d’activité 46.45Z et 20.42Z avec un flux dédié aux lots et au déstockage. Activer via `ENABLE_FR_REGISTRY=1`. |
 | [Portefeuille officiel L’Oréal](https://www.loreal.com/fr/nos-marques/) | Référence pour vérifier et ajouter des marques avec une URL probante. Les marques initiales du cahier des charges sont des cibles et les autres marques restent à confirmer auprès de la source officielle. |
 | Listes d’exposants, distributeurs, annuaires professionnels | URL HTTPS manuelle ou HTML structuré après validation des conditions de la source. Un lien extrait reste une piste. |
 | Flux RSS/Atom et sitemaps publics | Le connecteur repère les URL publiées. Pour consulter une URL découverte dans un cycle ultérieur, qualifier la piste et autoriser la source dans l’interface. |
@@ -36,3 +36,9 @@ Aucun accès automatisé à Google Search et aucun contournement des CAPTCHA. Le
 Le flux peut renvoyer les mêmes données à chaque lecture ou prendre en charge les paramètres `q`, `country` et `language`. Pour le second cas, ajouter `muezza_search=1` à l’URL configurée. Le robot retire ce marqueur local et utilise à chaque cycle une requête sélectionnée à partir des marques, gammes et pays. Les pays sont des codes ISO. Les adresses trouvées dans un annuaire tiers nécessitent une vérification humaine avant toute sollicitation.
 
 Les règles privilégient les sources déjà utiles et réservent régulièrement un cycle à l’exploration. Une source sans fournisseur exploitable peut encore apporter des pistes. Un produit ou une marque observée via données structurées apparaît dans **Marques et produits**, avec sa provenance. Les formats existants en catalogue public ne prouvent aucun stock.
+
+## Suivi des fournisseurs
+
+Après la migration 0008, la veille par défaut démarre toutes les deux heures à la minute 15 UTC. Les options un ou deux cycles quotidiens restent disponibles. ENABLE_EU_REGISTRY permet les requêtes des connecteurs publics [Brønnøysundregistrene](https://data.brreg.no/enhetsregisteret/api/enheter) et [PRH](https://avoindata.prh.fi/opendata-ytj-api/v3/companies). Les filtres de pays et la suspension par source restent applicables. Un échec permet une tentative sur un autre hôte. Les fiches de registre restent à vérifier, sans déduction de coordonnées.
+
+Dans Sourcing → Sources, distinguer les flux interrogés automatiquement et les liens de preuve associés aux fiches, accessibles via la recherche et la pagination. Les liens ne donnent aucune autorisation de collecte automatique. Le bouton indique la progression et le résultat ou le motif du report.

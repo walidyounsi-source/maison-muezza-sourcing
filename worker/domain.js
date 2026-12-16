@@ -78,6 +78,8 @@ export function supplierInput(input, brands) {
     'timezone','outreachBasis','recurrence','provenance','priceEvidence','resale','contactEvidence']) {
     details[field] = text(input.details?.[field],field==='notes'?3500:500);
   }
+  if(['pending','manual','verified','missing','found'].includes(input.details?.contactSearch))
+    details.contactSearch=input.published?'verified':input.details.contactSearch;
   details.contactEvidence = url(details.contactEvidence);
   const rejectedEmail = email(input.email);
   const s = {
@@ -167,15 +169,15 @@ export function draft(supplier, signature, kind='initial') {
     (nuxe?'Nuxe wholesale enquiry':'Wholesale cosmetics enquiry'),
   body:[fr?'Bonjour,':'Hi,',kind.startsWith('follow')?'':intro,kind==='initial'?interest:'',
     question,fr?'Merci beaucoup,':'Thanks in advance,',signature,
-    fr?'Si vous souhaitez ne plus recevoir de messages de notre part, répondez « stop ».':
+    fr?'Pour ne plus être contacté, répondez « stop ».':
       'If you’d prefer not to hear from us again, just reply “stop”.'].filter(Boolean).join('\n\n')};
 }
 
 export function classifyReply(subject, body, headers = {}, hasAttachment = false) {
-  const message = normalize(body.split(/\n(?:On |Le .+ a ecrit|>+|-----Original)/i)[0]).slice(0,6000);
+  const message = normalize(body).split(/\n(?:on |le .+ a ecrit|>+|-----original)/i)[0].slice(0,6000);
   const value = normalize(subject)+' '+message;
-  if (/^\s*(stop|unsubscribe)[.!\s]*$/.test(message) ||
-      /desinscri|ne plus (me |nous )?contact|retir(?:er|ez).{0,30}(?:liste|adresse)|remove me|do not contact|ne souhaitez plus|unsubscribe me/.test(message)) return 'Désinscription';
+  if (/^\s*(stop|unsubscribe)\b(?:[.! ,]*)(?:merci|please)?(?:\n|$)/.test(message) ||
+      /desinscri|ne plus (me |nous )?contact|retir(?:er|ez).{0,30}(?:liste|adresse)|remove me|do not contact|ne souhaite(?: pas| plus) recevoir|ne voulons plus recevoir|unsubscribe me/.test(message)) return 'Désinscription';
   if (/mailer-daemon|mail delivery subsystem/i.test(headers.from||'') ||
       /address not found|recipient address rejected|undeliverable|adresse introuvable|delivery status notification/.test(value)) return 'Adresse invalide';
   if (/out of office|absence du bureau|je suis absent|absent jusqu/.test(value)) return 'Absence temporaire';
