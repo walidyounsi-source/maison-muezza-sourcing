@@ -234,6 +234,17 @@ async function reconcile(env,token,item) {
   return false;
 }
 
+const automaticThreshold=settings=>Math.max(35,settings.opportunity_threshold);
+const automaticEligibility=`s.status IN ('Qualifié','À contacter','Brouillon prêt')
+  AND s.website<>'' AND s.country<>'' AND s.category<>'' AND s.category<>'Autre'
+  AND (s.registry<>'' OR s.legal_name<>'')
+  AND trim(coalesce(json_extract(s.details,'$.contactEvidence'),''))<>''
+  AND trim(coalesce(json_extract(s.details,'$.outreachBasis'),''))<>''
+  AND (trim(coalesce(json_extract(s.details,'$.products'),''))<>''
+    OR trim(coalesce(json_extract(s.details,'$.terms'),''))<>'')
+  AND NOT EXISTS (SELECT 1 FROM compliance_checks c
+    WHERE c.owner_type='supplier' AND c.owner_id=s.id AND c.state='risk')`;
+
 async function dispatch(env,token,item,settings,supplier,parent) {
   const date=unixDayParis();
   const {n,initial}=await row(env,`SELECT count(*) n,coalesce(sum(kind='initial'),0) initial FROM outreach_queue WHERE dispatch_day=?`,date);
@@ -255,6 +266,10 @@ async function dispatch(env,token,item,settings,supplier,parent) {
       item.recipient,current.domain,current.id);
     if(excluded||BLOCKED_STATUS.includes(current.status)||!current.published||current.email!==item.recipient||
         !JSON.parse(current.details).outreachBasis) error='Prospection non autorisée pour cette fiche';
+    if(item.kind==='initial'&&item.status==='draft'&&(gate.mode!=='automatic'||!await row(env,
+      `SELECT s.id FROM suppliers s JOIN supplier_opportunity_scores points ON points.id=s.id
+       WHERE s.id=? AND s.risk<60 AND points.opportunity_score>=? AND ${automaticEligibility}`,
+      current.id,automaticThreshold(gate)))) error='Qualification automatique insuffisante';
     if (item.kind.startsWith('follow')) {
       const thread=parent?.gmail_thread?await row(env,'SELECT replied_at FROM email_threads WHERE gmail_id=?',parent.gmail_thread):null;
       if(!thread||thread.replied_at) error='Relance interrompue';
@@ -354,12 +369,13 @@ export async function gmailCycle(env,{manual=false,slot}={}) {
         if(!manual&&!uncertain&&!settings.simulation&&!settings.sending_paused&&settings.mode!=='manual'&&settings.gmail_test_at&&!settings.send_fault) {
           const candidates=await rows(env,`SELECT o.* FROM outreach_queue o JOIN suppliers s ON s.id=o.supplier_id
             LEFT JOIN supplier_opportunity_scores points ON points.id=s.id
-            WHERE o.scheduled_at<=? AND (o.kind<>'initial' OR points.opportunity_score>=?) AND (o.status='approved' OR (?='automatic' AND o.status='draft' AND o.kind IN ('initial','follow7','follow21')))
+            WHERE o.scheduled_at<=? AND (o.status='approved' OR (?='automatic' AND o.status='draft'
+              AND (o.kind IN ('follow7','follow21') OR (o.kind='initial' AND points.opportunity_score>=? AND ${automaticEligibility}))))
             AND s.published=1 AND s.status NOT IN ('Non intéressé','Exclu','Ne plus contacter') AND s.email=o.recipient
             AND json_extract(s.details,'$.outreachBasis')<>'' AND s.risk<60
             AND NOT EXISTS (SELECT 1 FROM suppression_list x WHERE (x.kind='supplier' AND x.value=s.id)
               OR (x.kind='email' AND x.value=s.email) OR (x.kind='domain' AND x.value=s.domain))
-            ORDER BY CASE WHEN o.kind IN ('follow7','follow21','reply') THEN 0 ELSE 1 END,points.opportunity_score DESC,s.score DESC,o.scheduled_at LIMIT 12`,now(),settings.opportunity_threshold,settings.mode);
+            ORDER BY CASE WHEN o.kind IN ('follow7','follow21','reply') THEN 0 ELSE 1 END,points.opportunity_score DESC,s.score DESC,o.scheduled_at LIMIT 12`,now(),settings.mode,automaticThreshold(settings));
           const report=await row(env,"SELECT * FROM outreach_queue WHERE kind='report' AND status='draft' ORDER BY created_at LIMIT 1");
           if(report&&settings.report_mail&&await dispatch(env,token,report,settings)) {
             detail+=' Rapport interne envoyé.';

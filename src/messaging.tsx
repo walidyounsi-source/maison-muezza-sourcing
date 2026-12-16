@@ -56,6 +56,7 @@ export function Messaging({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:bool
 export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolean;initial:string}){
   const [tab,setTab]=useState(initial||'pilotage');
   const r=useData('/settings',!isDemo),a=useAction();
+  const system=useData('/settings/system',!isDemo&&['systeme','quotas'].includes(tab));
   const value=isDemo?{settings:{mode:'manual',cycles:2,max_new:5,max_mail:10,signature:'L’équipe Maison Muezza',countries:'FR,BE,DE,IT,ES',
     sending_paused:1,automation_paused:0},configured:false,connected:false,suppression:[],allowedSources:[],audit:[]}:r.data;
   if(!value)return r.error?<Feedback error={r.error}/>:<Loading/>;
@@ -71,7 +72,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
     </>}/>
     <Feedback error={r.error||a.error||(gmailStatus==='error'?'Autorisation Gmail refusée ou incomplète. Vérifiez le compte, les autorisations et l’URL de rappel.':'')}
       notice={a.notice||(gmailStatus==='connected'?'Gmail connecté. Effectuez un test avant d’activer les envois.':'')}/>
-    <div className="tabs">{[['pilotage','Pilotage'],['gmail','Gmail et prospection'],['quotas','Quotas et fonctionnement'],['exclusions','Exclusions'],['audit','Audit']].filter(([key])=>key!=='audit'||isAdmin)
+    <div className="tabs">{[['pilotage','Pilotage'],['gmail','Gmail et prospection'],['quotas','Quotas et fonctionnement'],['exclusions','Exclusions'],['systeme','Informations système'],['audit','Audit']].filter(([key])=>key!=='audit'||isAdmin)
       .map(([key,label])=><button className={tab===key?'active':''} key={key} onClick={()=>setTab(key)}>{label}</button>)}</div>
     {tab==='pilotage'&&<Section title="Instructions de sourcing">
       <div className="padded"><Form busy={isDemo||a.busy} onSubmit={form=>call('/settings',Object.fromEntries(form),'Instructions enregistrées.')}>
@@ -93,7 +94,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
     </Section>}
     {tab==='pilotage'&&<div className="spaced"><Section title="Qualification pour la prospection">
       <div className="padded"><Form busy={isDemo||!isAdmin||a.busy} onSubmit={form=>call('/settings',{action:'qualification',threshold:form.get('threshold')})}>
-        <Field label="Score commercial minimum sur 100 pour un premier contact" name="threshold" type="number" min={0} max={100} value={s.opportunity_threshold??0} required/>
+        <Field label="Score commercial minimum sur 100 pour un premier contact automatique" name="threshold" type="number" min={35} max={100} value={Math.max(35,s.opportunity_threshold??35)} required/>
       </Form></div>
     </Section></div>}
     {tab==='gmail'&&<div className="split">
@@ -138,6 +139,8 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
       <div className="split spaced">
         <Section title="Limites des services"><div className="padded stack">
           <strong><BudgetStatus demo={isDemo}/></strong>
+          {system.data&&<p>Sourcing · plafond configuré de {system.data.capacity.sourceLimit} requêtes par jour, capacité planifiée maximale de {system.data.capacity.scheduledSourceRequests} requêtes sur {system.data.capacity.sourceSlots} créneaux. Le cache et la disponibilité des sources réduisent le volume réel.</p>}
+          {system.data&&<p>Envois · au plus {system.data.capacity.sendsPerLocalWindow} créneaux utilisables sur une fenêtre locale de huit heures, selon le mode et le plafond actifs.</p>}
           <p>Workers Free · 100 000 requêtes dynamiques par jour. D1 Free · 5 millions de lignes lues et 100 000 lignes écrites par jour.</p>
           <p>Gmail API · 15 000 unités de quota par minute et par utilisateur. Les limites d’envoi de la boîte Gmail s’appliquent séparément.</p>
           <p>Annuaire des Entreprises · {value.registry?'activé':'désactivé'}. Domaines autorisés · {value.allowedSources.join(', ')||'aucun domaine ajouté'}.</p>
@@ -158,6 +161,24 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
         </div></Section>
       </div>
     </>}
+    {tab==='systeme'&&<Section title="Informations système">
+      {isDemo?<Empty>Disponibles sur une instance connectée à sa base D1.</Empty>:system.error?<Feedback error={system.error}/>:!system.data?<Loading/>:
+        <div className="padded stack">
+          <div className="action-list">
+            <div><span>Version Worker</span><strong>{system.data.version||'Non renseignée'}</strong></div>
+            <div><span>Commit Git</span><strong>{system.data.commit||'Non associé'}</strong></div>
+            <div><span>Dernier déploiement attesté</span><strong>{system.data.deployedAt?formatDate(system.data.deployedAt,true):'Non attesté'}</strong></div>
+            <div><span>Création de la version Worker</span><strong>{formatDate(system.data.uploadedAt,true)}</strong></div>
+            <div><span>Schéma D1</span><strong>{system.data.schema||'Historique indisponible'}</strong></div>
+            <div><span>Migrations attendues</span><strong>{system.data.pending.length?system.data.pending.join(', '):'Toutes appliquées'}</strong></div>
+            <div><span>Tâches automatiques</span><strong>{system.data.automationPaused?'En pause':'Planifiées par la configuration'}</strong></div>
+            <div><span>Mode simulation</span><strong>{system.data.simulation?'Actif':'Inactif'}</strong></div>
+            <div><span>Prochain sourcing prévu</span><strong>{formatDate(system.data.nextSourcing,true)}</strong></div>
+            <div><span>Prochaine vérification Gmail prévue</span><strong>{formatDate(system.data.nextGmail,true)}</strong></div>
+            {system.data.recent.map((task:Data)=><div key={task.kind}><span>Dernier passage · {task.kind}</span><strong>{formatDate(task.started_at,true)}</strong></div>)}
+          </div>
+        </div>}
+    </Section>}
     {tab==='exclusions'&&<div className="split">
       <Section title="Ajouter une exclusion"><div className="padded">
         <Form busy={isDemo||a.busy} onSubmit={form=>call('/settings/suppression',Object.fromEntries(form),'Exclusion enregistrée.')}>

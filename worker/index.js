@@ -1,7 +1,8 @@
+import {systemInformation} from './system.js';
 import {AppError,audit,q,readBody,row,rows,run} from './db.js';
 import {BLOCKED_STATUS,CHECKS,draft,email,list,makeQueries,now,text,url,uuid} from './domain.js';
 import {completeOAuth,disconnect,gmailConfigured,gmailCycle,queue,startOAuth,suppress,testMail} from './gmail.js';
-import {due,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
+import {due,EXTRA_CRON,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
 import {overview,reports} from './overview.js';
 import {sameOrigin,session,sessionCookie,sha64,signIn} from './security.js';
 import {approvedSource,saveSupplier,search} from './sourcing.js';
@@ -49,7 +50,7 @@ async function updateSettings(env,b,actor) {
     await run(env,'UPDATE settings SET report_mail=? WHERE id=1',Number(b.enabled===true));
   } else if(b.action==='qualification') {
     admin(actor);
-    await run(env,'UPDATE settings SET opportunity_threshold=? WHERE id=1',count(b.threshold,0,100));
+    await run(env,'UPDATE settings SET opportunity_threshold=? WHERE id=1',count(b.threshold,35,100));
   } else if(b.action==='simulation') {
     admin(actor);
     await run(env,'UPDATE settings SET simulation=?,sending_paused=1 WHERE id=1',Number(b.enabled===true));
@@ -244,6 +245,7 @@ async function api(env,request,path,params,actor,ctx) {
     return {ok:true};
   }
 
+  if(path==='/settings/system'&&get) return systemInformation(env,await row(env,'SELECT * FROM settings WHERE id=1'));
   if(path==='/settings'&&get) {
     const settings=await row(env,'SELECT * FROM settings WHERE id=1');
     return {settings,quota:await quotas(env,settings),
@@ -457,14 +459,17 @@ export default {
   async scheduled(event,env){
     const date=new Date(event.scheduledTime), settings=await row(env,'SELECT * FROM settings WHERE id=1');
     if(settings.automation_paused) return;
-    if(event.cron===SOURCE_CRON&&due(date,settings.source_minutes)) {
-      await search(env,{slot:'sourcing:'+date.toISOString().slice(0,16)});
+    const extraSource=event.cron===EXTRA_CRON&&env.ENABLE_EXTRA_SOURCE_SLOTS==='1'&&due(date,settings.source_minutes,5);
+    const extraGmail=event.cron===EXTRA_CRON&&env.ENABLE_EXTRA_GMAIL_SLOTS==='1'&&due(date,settings.gmail_minutes,10);
+    if((event.cron===SOURCE_CRON&&due(date,settings.source_minutes))||extraSource) {
+      const roundStart=new Date(date.getTime()-(extraSource?300000:0)).toISOString();
+      await search(env,{slot:'sourcing:'+date.toISOString().slice(0,16),roundStart});
     } else if(event.cron==='30 18 * * *') {
       await reports(env,date,{scheduled:true});
       await env.DB.batch([
         q(env,'DELETE FROM oauth_states WHERE expires_at<?',now()),
         q(env,"DELETE FROM quota_usage WHERE unit LIKE 'login:%' AND day<?",date.toISOString().slice(0,10)),
       ]);
-    } else if(event.cron===GMAIL_CRON&&due(date,settings.gmail_minutes,1)) await gmailCycle(env,{slot:'gmail:'+date.toISOString().slice(0,16)});
+    } else if((event.cron===GMAIL_CRON&&due(date,settings.gmail_minutes,1))||extraGmail) await gmailCycle(env,{slot:'gmail:'+date.toISOString().slice(0,16)});
   },
 };

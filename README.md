@@ -65,3 +65,5 @@ Les connecteurs externes, les tâches Cloudflare hébergées et l’envoi Gmail 
 ## Exploitation et quotas
 
 Les paramètres pilotent le sourcing, la messagerie et les paliers d’envoi. Vérifiez les limites de l’offre gratuite, les prérequis Gmail et la cadence effective avant toute mise en service. [Audit d’exploitation](docs/OPERATIONS.md)
+
+Pour reprendre la version Cloudflare et vérifier le déploiement, consulter le [dossier de reprise](docs/REPRISE_PRODUCTION.md). Le [guide des sources commerciales](docs/SOURCES_COMMERCIALES.md) documente les parcours manuels et les autorisations requises.

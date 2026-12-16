@@ -3,6 +3,16 @@ import { ArrowRight, BookOpen, Globe2, Pause, Play, Plus, Radar, Search, Sparkle
 import { demo, demoSuppliers } from './demo';
 import {api,Area,Badge,country,type Data,Empty,Feedback,Field,Filter,Form,formatDate,LinkOut,Loading,Modal,PageHead,Section,Select,statusTone,useAction,useData} from './ui';
 
+const commercialSources=[
+  {name:'Destockplus · Cosmétique et beauté',url:'https://www.destockplus.com/acheter/Cosmetique-Beaute-1-10.html',description:'Lots, surplus, anciennes gammes et fins de série en France.'},
+  {name:'Ankorstore',url:'https://www.ankorstore.com/',description:'Marques et grossistes B2B. Certaines offres nécessitent un compte professionnel.'},
+  {name:'Cosmetic Valley',url:'https://www.cosmetic-valley.com/',description:'Fabricants, conditionneurs et distributeurs français.'},
+  {name:'EquipHotel',url:'https://www.equiphotel.com/',description:'Exposants des secteurs de l’hôtellerie, du bien-être et des produits d’accueil.'},
+  {name:'Cosmoprof',url:'https://www.cosmoprof.com/en/visit/exhibitors-directory/',description:'Exposants européens et internationaux du secteur cosmétique.'},
+  {name:'Interencheres',url:'https://www.interencheres.com/',description:'Rechercher les ventes professionnelles et les liquidations de stocks.'},
+  {name:'Nuxe',url:'https://fr.nuxe.com/',description:'Vérifier les gammes et les références avant de valider une piste fournisseur.'},
+];
+
 export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boolean;navigate:(p:string)=>void}){
   const r=useData('/sourcing',!isDemo), a=useAction();
   const [dialog,setDialog]=useState(''),[tab,setTab]=useState('Sources'),[sourceLead,setSourceLead]=useState<Data|null>(null);
@@ -18,7 +28,7 @@ export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boole
       },'Cycle enregistré dans le journal.')}><Play size={16}/> Lancer une recherche</button>
     </>}/>
     <Feedback error={r.error||a.error} notice={a.notice}/>
-    <div className="tabs">{['Sources','Pistes','Requêtes','Journal'].map(v=><button key={v} onClick={()=>setTab(v)} className={v===tab?'active':''}>{v}</button>)}</div>
+    <div className="tabs">{['Sources','Recherche manuelle','Pistes','Requêtes','Journal'].map(v=><button key={v} onClick={()=>setTab(v)} className={v===tab?'active':''}>{v}</button>)}</div>
     {tab==='Sources'&&<Section title="Sources autorisées" action={<button className="btn" disabled={isDemo||!isAdmin} onClick={()=>{setSourceLead(null);setDialog('source');}}><Plus size={16}/> Source</button>}>
       {data.sources.length?<div className="stack padded">{data.sources.map((s:Data)=>
         <div key={s.id} className="record row"><span><strong>{s.name}</strong><small>{s.kind}{s.country?' · '+country(s.country):''} · {s.hits} pistes · {s.attempts} tentatives</small>
@@ -27,6 +37,15 @@ export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boole
           <button className="btn" onClick={()=>void a.act(async()=>{await api('/sourcing/source','PATCH',{id:s.id,active:!s.active});r.refresh();})} disabled={!isAdmin||a.busy}>
             {s.active?<Pause size={15}/>:<Play size={15}/>} {s.active?'Suspendre':'Activer'}</button>
         </div>)}</div>:<Empty icon={<Globe2 size={22}/>}>{data.registry?'L’Annuaire des Entreprises apparaît après le premier cycle.':'Aucune source automatique autorisée. Activez le registre français ou ajoutez un domaine autorisé.'}</Empty>}
+    </Section>}
+    {tab==='Recherche manuelle'&&<Section title="Sources commerciales à consulter">
+      <div className="padded stack">
+        <p>Recherchez d’abord Nuxe, toutes gammes confondues, puis Caudalie, Garancia, Filorga et L’Oréal. Enregistrez l’URL précise de l’offre ou du fournisseur repéré.</p>
+        <div className="page-actions"><button className="btn" disabled={isDemo} onClick={()=>setDialog('lead')}><Plus size={16}/> Enregistrer une piste</button></div>
+        {commercialSources.map(source=><div className="record" key={source.url}>
+          <LinkOut href={source.url}>{source.name}</LinkOut><small>{source.description}</small>
+        </div>)}
+      </div>
     </Section>}
     {tab==='Pistes'&&<Section title="Pistes de recherche" action={<button className="btn" disabled={isDemo} onClick={()=>setDialog('lead')}><Plus size={16}/> Piste</button>}>
       {data.leads.length?<div className="stack padded">{data.leads.map((lead:Data)=>

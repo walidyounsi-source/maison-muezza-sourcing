@@ -238,7 +238,7 @@ async function chooseQuery(env,source,settings,brands) {
     ??(pending?{...pending,page:pending.next_page}:null);
 }
 
-export async function search(env,{manual=false,slot,actor='cron'}={}) {
+export async function search(env,{manual=false,slot,roundStart,actor='cron'}={}) {
   const id=slot||uuid();
   return lease(env,'sourcing',90,async()=>{
     const settings=await row(env,'SELECT * FROM settings WHERE id=1');
@@ -268,10 +268,13 @@ export async function search(env,{manual=false,slot,actor='cron'}={}) {
     let found=0, errors=0, requests=0;
     const messages=[];
     const prior=(await row(env,"SELECT count FROM quota_usage WHERE day=? AND unit='source'",day()))?.count??0;
+    const recentHosts=roundStart?new Set((await rows(env,'SELECT url FROM search_strategies WHERE last_at>=?',roundStart))
+      .map(source=>new URL(source.url).host)):new Set();
     for (const source of sources) {
       if(requests>=1||prior>=settings.source_limit) break;
       if(!approvedSource(env,source.url)) continue;
       const target=new URL(source.url);
+      if(recentHosts.has(target.host)) continue;
       const searchable=source.kind==='directory'&&target.searchParams.get('muezza_search')==='1';
       target.searchParams.delete('muezza_search');
       const query=source.kind==='registry'||searchable?await chooseQuery(env,source,settings,brands):

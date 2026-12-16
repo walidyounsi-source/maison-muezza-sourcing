@@ -3,6 +3,7 @@ import {row,rows} from './db.js';
 
 export const SOURCE_CRON = '*/15 * * * *';
 export const GMAIL_CRON = '1,16,31,46 * * * *';
+export const EXTRA_CRON = '5,10,20,25,35,40,50,55 * * * *';
 export const TIERS = [[5,10],[10,20],[20,40],[30,60],[50,100]];
 
 export function nextSlot(date,minutes,offset=0) {
@@ -17,6 +18,18 @@ export function due(date,minutes,offset=0) {
 export function unixDayParis(date=new Date()) {
   const {year,month,day}=dateInZone(date,'Europe/Paris');
   return [year,month,day].join('-');
+}
+
+export function scheduledCapacity(settings,env={}) {
+  const sourcingCycles=1440/settings.source_minutes;
+  const sourceSlots=sourcingCycles*(env.ENABLE_EXTRA_SOURCE_SLOTS==='1'?2:1);
+  const gmailSlots=480/settings.gmail_minutes*(env.ENABLE_EXTRA_GMAIL_SLOTS==='1'?2:1);
+  return {
+    sourcingCycles,sourceSlots,sourceLimit:settings.source_limit,
+    scheduledSourceRequests:settings.automation_paused?0:Math.min(settings.source_limit,sourceSlots*2),
+    sendsPerLocalWindow:settings.automation_paused||settings.sending_paused||settings.simulation||settings.mode==='manual'||settings.send_fault||!settings.gmail_test_at?0:
+      Math.min(sendLimits(settings).sent,gmailSlots),
+  };
 }
 
 export function sendLimits(settings) {

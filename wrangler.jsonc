@@ -4,6 +4,7 @@
   "main": "worker/index.js",
   "compatibility_date": "2026-03-01",
   "workers_dev": true,
+  "version_metadata": { "binding": "WORKER_VERSION" },
   "preview_urls": false,
   "assets": {
     "directory": "./dist",
@@ -17,5 +18,5 @@
       "database_id": "00000000-0000-0000-0000-000000000000"
     }
   ],
-  "triggers": { "crons": ["1,16,31,46 * * * *", "*/15 * * * *", "30 18 * * *"] }
+  "triggers": { "crons": ["1,16,31,46 * * * *", "*/15 * * * *", "30 18 * * *", "5,10,20,25,35,40,50,55 * * * *"] }
 }

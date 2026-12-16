@@ -183,3 +183,52 @@ test('la simulation bloque le test Gmail et une hausse nécessite une revue expl
   assert.equal((await settings({...tier,authorized:true})).data.outreach_mail,20);
   assert.equal(fetchSpy.mock.callCount(),0);
 });
+
+test('les passages supplémentaires sont désactivés par défaut et idempotents après activation',async ()=>{
+  const env=environment();
+  const cron='5,10,20,25,35,40,50,55 * * * *';
+  const date=Date.UTC(2026,11,14,9);
+  await app.scheduled({cron,scheduledTime:date+5*60000},env);
+  assert.equal((await row(env,'SELECT count(*) n FROM agent_runs')).n,0);
+  env.ENABLE_EXTRA_SOURCE_SLOTS='1';
+  env.ENABLE_EXTRA_GMAIL_SLOTS='1';
+  await app.scheduled({cron,scheduledTime:date+5*60000},env);
+  await app.scheduled({cron,scheduledTime:date+5*60000},env);
+  await app.scheduled({cron,scheduledTime:date+10*60000},env);
+  assert.equal((await row(env,'SELECT count(*) n FROM agent_runs')).n,2);
+  const cookie=await login(env);
+  const result=await request(env,'/settings/system','GET',undefined,cookie);
+  assert.equal(result.status,200);
+  assert.equal(result.data.capacity.sourceSlots,192);
+  assert.equal(result.data.capacity.scheduledSourceRequests,300);
+  assert.equal(result.data.capacity.sendsPerLocalWindow,0);
+  assert.equal(result.data.deployedAt,null);
+  assert.equal(result.data.journalAvailable,false);
+});
+
+test('un premier envoi automatique exige des pièces de qualification et respecte les risques',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-12-14T10:00:00Z')});
+  const env=environment(),cookie=await login(env);
+  const input={...sample,registry:'123456789',status:'À contacter',details:{...sample.details,products:'Coffrets Nuxe'}};
+  const {data}=await request(env,'/suppliers','POST',input,cookie);
+  const weak={...input,name:'Entreprise sans catalogue',legal_name:'Entreprise sans catalogue SAS',registry:'987654321',
+    website:'https://weak.example.com',email:'contact@weak.example.com',details:{...sample.details,contactEvidence:'https://weak.example.com/contact'}};
+  const other=await request(env,'/suppliers','POST',weak,cookie);
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','wy.wailab@gmail.com',
+    await seal(env,{refresh:'fixture-token'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='automatic',sending_paused=0 WHERE id=1",now());
+  await run(env,"INSERT INTO compliance_checks VALUES ('supplier',?,'Authenticité','risk','À vérifier',?)",data.id,now());
+  let sent=0;
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target==='https://oauth2.googleapis.com/token')return Response.json({access_token:'fixture-access'});
+    assert.match(target,/messages\/send$/);
+    sent++;
+    return Response.json({id:'simulated',threadId:'fixture-thread'});
+  });
+  await gmailCycle(env,{slot:'held-by-risk'});
+  assert.equal(sent,0);
+  await run(env,'DELETE FROM compliance_checks WHERE owner_id=?',data.id);
+  await gmailCycle(env,{slot:'qualified'});
+  assert.equal(sent,1);
+  assert.equal((await row(env,'SELECT status FROM outreach_queue WHERE supplier_id=?',other.data.id)).status,'draft');
+});
