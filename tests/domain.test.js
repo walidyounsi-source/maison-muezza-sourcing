@@ -95,3 +95,12 @@ test('la clé de jeton est nécessaire au déchiffrement et MIME garde un ID sta
   assert.match(result,/Message-ID: <id-42@muezza-sourcing.invalid>/);
   assert.doesNotMatch(result,/\r\nBcc:/);
 });
+
+test('le report respecte Retry-After et augmente progressivement sans en-tête',async ()=>{
+  const {retryAt}=await import('../worker/sourcing.js');
+  const start=Date.UTC(2026,11,16,0,0);
+  assert.equal(retryAt('172800',0,start,()=>0),'2026-12-18T00:00:00.000Z');
+  assert.equal(retryAt('Wed, 16 Dec 2026 01:00:00 GMT',0,start,()=>0),'2026-12-16T01:00:00.000Z');
+  assert.equal(retryAt(null,0,start,()=>0),'2026-12-16T00:15:00.000Z');
+  assert.equal(retryAt(null,1,start,()=>0.5),'2026-12-16T00:33:00.000Z');
+});

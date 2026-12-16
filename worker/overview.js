@@ -1,7 +1,7 @@
 import {afterDays,day,now} from './domain.js';
 import {q,row,rows,run} from './db.js';
 import {queue} from './gmail.js';
-import {SOURCE_LIMIT} from './sourcing.js';
+import {nextSlot,quotas} from './operations.js';
 
 export async function metrics(env,from=day()) {
   const today=day();
@@ -23,29 +23,29 @@ export async function metrics(env,from=day()) {
       (SELECT count(*) FROM opportunities) opportunities,(SELECT count(*) FROM opportunities WHERE kind='partner') partners,
       (SELECT count(*) FROM search_results WHERE state='À explorer') leads,
       (SELECT count(*) FROM agent_runs WHERE state='Erreur' AND started_at>=?) errors,
-      (SELECT count(*) FROM search_queries WHERE attempted_at>=?) queries`,from,from,from),
+      (SELECT count(*) FROM search_queries WHERE attempted_at>=?) queries,
+      (SELECT count(*) FROM supplier_opportunity_scores WHERE opportunity_score>=65) high_potential,
+      (SELECT count(*) FROM outreach_queue WHERE status='sent' AND kind IN ('follow7','follow21') AND sent_at>=?) followups_today,
+      (SELECT count(*) FROM email_messages WHERE classification='Fournisseur intéressé' AND received_at>=?) positive_today,
+      (SELECT count(*) FROM email_messages WHERE classification='Catalogue reçu' AND received_at>=?) catalogues_today,
+      (SELECT count(*) FROM email_messages WHERE classification='Devis reçu' AND received_at>=?) quotes_today,
+      (SELECT count(*) FROM search_strategies WHERE active=1 AND coalesce(cooldown_until,'')<=?) sources_ready,
+      (SELECT count(*) FROM search_strategies WHERE active=0 OR coalesce(cooldown_until,'')>?) sources_paused`,
+      from,from,from,today,today,today,today,now(),now()),
   ]);
   return Object.assign({},...values.map(v=>v.results[0]));
 }
 
 export function nextSearch(settings,date=new Date()) {
-  if(settings.automation_paused) return null;
-  for(let offset=0;offset<=1;offset++){
-    for(const hour of settings.cycles===1?[6]:[6,14]){
-      const next=new Date(date);
-      next.setUTCDate(next.getUTCDate()+offset);
-      next.setUTCHours(hour,15,0,0);
-      if(next>date) return next.toISOString();
-    }
-  }
-  return null;
+  return settings.automation_paused?null:nextSlot(date,settings.source_minutes);
 }
 
 export async function overview(env) {
   const settings=await row(env,'SELECT * FROM settings WHERE id=1');
   return {
     settings,metrics:await metrics(env),next:nextSearch(settings),
-    quota:await rows(env,"SELECT unit,count FROM quota_usage WHERE day=? AND unit IN ('source','gmail-api')",day()),
+    nextGmail:settings.automation_paused?null:nextSlot(new Date(),settings.gmail_minutes,1),
+    quota:await quotas(env,settings),
     runs:await rows(env,"SELECT * FROM agent_runs WHERE kind IN ('Manuel','Planifié') ORDER BY started_at DESC LIMIT 8"),
     lastSuccess:await row(env,"SELECT finished_at FROM agent_runs WHERE state='Terminé' AND kind IN ('Manuel','Planifié') ORDER BY finished_at DESC LIMIT 1"),
     recent:await rows(env,"SELECT id,name,country,category,status,score,created_at FROM suppliers ORDER BY created_at DESC LIMIT 6"),
@@ -57,7 +57,7 @@ export async function reports(env,date,{scheduled=false}={}) {
   const end=date.toISOString(), dayString=end.slice(0,10);
   const periods=[['daily',scheduled?afterDays(end,-1):dayString]];
   if(date.getUTCDay()===0) periods.push(['weekly',afterDays(end,-7)]);
-  const settings=await row(env,'SELECT report_mail FROM settings WHERE id=1');
+  const settings=await row(env,'SELECT * FROM settings WHERE id=1');
   for(const [period,from] of periods){
     const summary=await metrics(env,from);
     const payload={metrics:summary,quota:await rows(env,"SELECT unit,count FROM quota_usage WHERE day=? AND unit IN ('source','gmail-api')",dayString),
@@ -65,7 +65,7 @@ export async function reports(env,date,{scheduled=false}={}) {
       leads:await rows(env,"SELECT title,url FROM search_results WHERE created_at>=? ORDER BY created_at DESC LIMIT 6",from),
       gems:await rows(env,"SELECT title,kind,confirmed FROM opportunities ORDER BY confirmed DESC,updated_at DESC LIMIT 5"),
       recommendation:summary.leads?'Examiner les nouvelles pistes et ajouter les sources pertinentes.':
-        'Ajouter une source autorisée ou diversifier les catégories et pays suivis.',limits:{source:SOURCE_LIMIT,'gmail-api':300}};
+        'Ajouter une source autorisée ou diversifier les catégories et pays suivis.',limits:{source:settings.source_limit,'gmail-api':settings.gmail_limit}};
     const id=period+':'+dayString;
     await run(env,`INSERT INTO reports VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
       from_at=excluded.from_at,through_at=excluded.through_at,payload=excluded.payload,created_at=excluded.created_at

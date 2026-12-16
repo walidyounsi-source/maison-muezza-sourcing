@@ -143,6 +143,16 @@ export function SupplierDetail({id,isDemo,navigate}:{id:string;isDemo:boolean;na
     <Feedback error={a.error} notice={a.notice}/>
     <div className="detail-meta"><Badge tone={statusTone(s.status)}>{s.status}</Badge><Badge tone="gold">Pertinence {s.score}/100</Badge>
       <Badge>Confiance {s.confidence??'—'}/100</Badge><Badge tone={s.risk>=60?'red':'neutral'}>Risque {s.risk??'—'}/100</Badge></div>
+    {data.opportunityScore&&<Section title="Potentiel commercial">
+      <div className="padded stack">
+        <strong>{data.opportunityScore.opportunity_score} / 100 · éléments documentés</strong>
+        <small>Marques {data.opportunityScore.brand_points}/30 · Prix et lots {data.opportunityScore.price_points}/25 · Traçabilité {data.opportunityScore.trust_points}/15 · Minimum {data.opportunityScore.moq_points}/10 · Livraison {data.opportunityScore.logistics_points}/10 · Récurrence {data.opportunityScore.recurrence_points}/10</small>
+        <small>Informations à vérifier · {[
+          ['price_known','tarifs et lots'],['moq_known','minimum de commande'],['logistics_known','livraison en France'],
+          ['recurrence_known','récurrence'],['provenance_known','provenance'],
+        ].filter(([key])=>!data.opportunityScore[key]).map(([,label])=>label).join(', ')||'aucune parmi ces critères'}.</small>
+      </div>
+    </Section>}
     <div className="tabs">{['Informations','Échanges','Documents','Conformité'].map(t=><button key={t} className={tab===t?'active':''} onClick={()=>setTab(t)}>{t}</button>)}</div>
     {tab==='Informations'&&<div className="split">
       <Section title="Coordonnées et conditions"><div className="details-list">

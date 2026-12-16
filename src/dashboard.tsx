@@ -1,4 +1,5 @@
 import { ArrowRight, ArrowUpRight, Building2, CircleCheck, Clock3, Gem, Mail, Play, Radar, Sparkles, Target, TriangleAlert, UsersRound } from 'lucide-react';
+import {BudgetStatus,demoQuota,QuotaCards} from './quotas';
 import { demo } from './demo';
 import { api, Badge, country, Empty, Feedback, formatDate, Loading, More, Section, statusTone, useAction, useData } from './ui';
 
@@ -8,8 +9,6 @@ export default function Dashboard({isDemo,navigate,openSearch}:{isDemo:boolean;n
   const view=isDemo?demo:data;
   if(!view)return error?<Feedback error={error}/>:<Loading/>;
   const {settings,metrics:m,runs,quota,recent}=view;
-  const source=quota.find((q:{unit:string})=>q.unit==='source')?.count??0;
-  const gmail=quota.find((q:{unit:string})=>q.unit==='gmail-api')?.count??0;
   const cards=[
     {label:'Fournisseurs',value:m.total,icon:Building2,detail:m.today?'+'+m.today+' aujourd’hui':'Total dans le CRM',href:'/fournisseurs'},
     {label:'Qualifiés',value:m.qualified,icon:CircleCheck,detail:m.to_contact+' à contacter',href:'/fournisseurs?status=Qualifié'},
@@ -41,6 +40,18 @@ export default function Dashboard({isDemo,navigate,openSearch}:{isDemo:boolean;n
         <span className="stat-label">{label}</span><strong>{value}</strong><span className="stat-detail">{detail}</span>
       </button>)}
     </div>
+    {!isDemo&&<Section title="Activité aujourd’hui" action={<Badge>{m.sources_ready} sources disponibles · {m.sources_paused} suspendues ou en attente</Badge>}>
+      <div className="padded daily-metrics">
+        {[
+          ['Découverts',m.today],['Fournisseurs à fort potentiel',m.high_potential],['Premiers contacts',m.contacted_period],
+          ['Relances effectuées',m.followups_today],['Fournisseurs ayant répondu',m.replied_period],
+          ['Réponses positives',m.positive_today],['Catalogues reçus',m.catalogues_today],['Devis reçus',m.quotes_today],
+        ].map(([label,value])=><div key={label}><strong>{value}</strong><small>{label}</small></div>)}
+      </div>
+      <details className="padded"><summary>Comment lire les résultats</summary>
+        <p>Une source est un annuaire, un site ou un flux consulté. Une piste est un indice à explorer. Un fournisseur est une entreprise identifiée. Une fiche qualifiée a franchi la revue de son statut. Une opportunité est un lot ou un partenariat enregistré.</p>
+      </details>
+    </Section>}
     <div className="dashboard-grid">
       <Section title="Fournisseurs récents" action={<More href="/fournisseurs" navigate={navigate}>Voir tous</More>}>
         {!recent.length?<Empty icon={<UsersRound size={20}/>}>Les fournisseurs découverts ou importés apparaîtront ici.</Empty>:
@@ -55,7 +66,8 @@ export default function Dashboard({isDemo,navigate,openSearch}:{isDemo:boolean;n
         <div className="activity">
           <div><span className="activity-icon"><Clock3 size={16}/></span><span><strong>Prochaine recherche</strong><small>{formatDate(view.next,true)}</small></span></div>
           <div><span className="activity-icon"><Radar size={16}/></span><span><strong>Dernière recherche réussie</strong><small>{formatDate(view.lastSuccess?.finished_at,true)}</small></span></div>
-          <div><span className="activity-icon"><Target size={16}/></span><span><strong>Cycles de sourcing</strong><small>{settings.cycles} par jour · 7 j / 7</small></span></div>
+          <div><span className="activity-icon"><Mail size={16}/></span><span><strong>Prochaine vérification Gmail</strong><small>{isDemo?'Démonstration':view.connected?formatDate(data?.nextGmail,true):'Gmail déconnecté'}</small></span></div>
+          <div><span className="activity-icon"><Target size={16}/></span><span><strong>Cycles de sourcing</strong><small>{isDemo?96:1440/settings.source_minutes} par jour · 7 j / 7</small></span></div>
         </div>
       </Section>
       <Section title="À suivre" action={<More href="/messagerie" navigate={navigate}>Messagerie</More>}>
@@ -65,9 +77,9 @@ export default function Dashboard({isDemo,navigate,openSearch}:{isDemo:boolean;n
         </div>
         {m.uncertain>0&&<div className="notice"><TriangleAlert size={15}/> Vérifiez les envois Gmail incertains.</div>}
       </Section>
-      <Section title="Quotas gratuits" action={<More href="/parametres?section=quotas" navigate={navigate}>Détails</More>}>
-        <div className="quota-list">{[['Requêtes de sourcing',source,24],['Appels Gmail API',gmail,300]].map(([label,used,limit])=>
-          <div key={label}><div><span>{label}</span><strong>{used} / {limit}</strong></div><progress value={used} max={Number(limit)}/><small>{Number(limit)-Number(used)} restants aujourd’hui</small></div>)}</div>
+      <Section title="Quotas internes" action={<More href="/parametres?section=quotas" navigate={navigate}>Détails</More>}>
+        <QuotaCards quotas={isDemo?demoQuota:quota}/>
+        <div className="padded muted"><BudgetStatus demo={isDemo}/></div>
       </Section>
     </div>
     {runs[0]?.state==='Erreur'&&<div className="notice"><Sparkles size={16}/>{runs[0].detail}</div>}

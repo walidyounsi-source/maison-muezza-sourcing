@@ -2,7 +2,6 @@ import {AppError,audit,lease,q,reserve,row,rows,run} from './db.js';
 import {afterDays,day,domain,list,makeQueries,normalize,now,supplierInput,text,url,uuid} from './domain.js';
 
 export const REGISTRY = 'https://recherche-entreprises.api.gouv.fr/search';
-export const SOURCE_LIMIT = 24;
 const AGENT = 'MuezzaSourcing';
 
 export function approvedSource(env,sourceUrl) {
@@ -67,21 +66,39 @@ async function bodyLimit(response,limit) {
   }
 }
 
-async function sourceRequest(env,target,etag) {
+async function sourceRequest(env,target,limit,etag) {
   if (!approvedSource(env,target)) throw new Error('Domaine absent de la liste SOURCE_HOSTS');
-  if (!await reserve(env,'source',SOURCE_LIMIT)) throw new Error('Quota sources atteint');
+  if (!await reserve(env,'source',limit)) throw new Error('Quota sources atteint');
   const headers={'User-Agent':AGENT+'/1.0','Accept':'application/json, application/xml, text/html, text/plain'};
   if(etag) headers['If-None-Match']=etag;
   return fetch(target,{redirect:'manual',headers,signal:AbortSignal.timeout(6000)});
 }
 
+export function retryAt(header,failures,date=Date.now(),random=Math.random) {
+  const value=header?.trim();
+  const supplied=/^\d+$/.test(value??'')?date+Number(value)*1000:Date.parse(value??'');
+  const backoff=Math.min(6*3600000,15*60000*2**Math.min(failures,5));
+  const until=Number.isFinite(supplied)&&supplied<=8.64e15
+    ?Math.max(date+60000,supplied):date+backoff*(1+random()*0.2);
+  return new Date(until).toISOString();
+}
+
 function httpError(response) {
   const error=new Error('Source HTTP '+response.status);
-  const retry=response.headers.get('retry-after');
-  const seconds=/^\d+$/.test(retry??'')?Number(retry):0;
-  error.retryAt=seconds?new Date(Date.now()+Math.min(seconds,604800)*1000).toISOString():
-    (retry&&Number.isFinite(Date.parse(retry))?new Date(retry).toISOString():undefined);
+  error.status=response.status;
+  error.retryAfter=response.headers.get('retry-after');
   return error;
+}
+
+async function sourceRobots(env,target,limit) {
+  const cached=await row(env,'SELECT body FROM source_robots WHERE host=? AND expires_at>?',target.host,now());
+  if(cached) return cached.body;
+  const response=await sourceRequest(env,target.origin+'/robots.txt',limit);
+  if(!response.ok&&response.status!==404&&response.status!==410) throw httpError(response);
+  const body=response.ok?await bodyLimit(response,24000):'';
+  await run(env,`INSERT INTO source_robots VALUES (?,?,?) ON CONFLICT(host) DO UPDATE SET
+    body=excluded.body,expires_at=excluded.expires_at`,target.host,body,afterDays(now(),1));
+  return body;
 }
 
 function relativeLink(value,base) {
@@ -193,7 +210,7 @@ export async function saveSupplier(env,input,brands,id,allowMatch=false) {
 }
 
 async function chooseQuery(env,source,settings,brands) {
-  const history=await rows(env,'SELECT query,country,hits,error FROM search_queries WHERE source_id=? ORDER BY attempted_at DESC LIMIT 1500',source.id);
+  const history=await rows(env,'SELECT query,country,language,hits,error,next_page FROM search_queries WHERE source_id=? ORDER BY attempted_at DESC LIMIT 1500',source.id);
   const used=new Set(history.filter(r=>!r.error).map(r=>normalize(r.query)+'|'+r.country));
   const stats=new Map();
   for(const entry of history){
@@ -202,7 +219,7 @@ async function chooseQuery(env,source,settings,brands) {
     stats.set(entry.country,{hits:past.hits+entry.hits,attempts:past.attempts+1});
   }
   const registry=source.kind==='registry';
-  const countries=registry?['FR']:list(settings.countries);
+  const countries=registry?['FR']:source.country?[source.country]:list(settings.countries);
   let terms=makeQueries(brands,countries,settings.focus);
   if(registry) {
     terms=terms.map(item=>({...item,
@@ -215,7 +232,10 @@ async function chooseQuery(env,source,settings,brands) {
   };
   if(registry&&exploration) terms.unshift(...['beauté','dermocosmétique','parfumerie','hygiène','cosmetique hotelier'].map(query=>
     ({query,country:'FR',language:'fr',rank:19})));
-  return terms.sort((a,b)=>rank(a)-rank(b)).find(r=>!used.has(normalize(r.query)+'|'+r.country));
+  const pending=registry?history.find(r=>r.next_page):null;
+  if(pending&&source.attempts%3===2) return {...pending,page:pending.next_page};
+  return terms.sort((a,b)=>rank(a)-rank(b)).find(r=>!used.has(normalize(r.query)+'|'+r.country))
+    ??(pending?{...pending,page:pending.next_page}:null);
 }
 
 export async function search(env,{manual=false,slot,actor='cron'}={}) {
@@ -226,17 +246,22 @@ export async function search(env,{manual=false,slot,actor='cron'}={}) {
     if (!manual&&(await row(env,'SELECT id FROM agent_runs WHERE id=?',id))) return null;
     const started=now();
     if (settings.countries.split(',').includes('FR') && env.ENABLE_FR_REGISTRY==='1') {
-      await run(env,`INSERT OR IGNORE INTO search_strategies(id,name,kind,url,permission)
-        VALUES ('fr-registry','Annuaire des Entreprises','registry',?,'API publique — données ouvertes')`,REGISTRY);
+      await run(env,`INSERT OR IGNORE INTO search_strategies(id,name,kind,url,permission,country)
+        VALUES ('fr-registry','Annuaire des Entreprises','registry',?,'API publique — données ouvertes','FR')`,REGISTRY);
     }
     const brands=await rows(env,'SELECT * FROM brands WHERE active=1 ORDER BY priority,name LIMIT 100');
-    const sources=await rows(env,`SELECT * FROM search_strategies WHERE active=1 AND
+    const exploration=Math.floor(Date.now()/900000)%4===3;
+    const sources=await rows(env,`SELECT s.* FROM search_strategies s WHERE active=1 AND
       (cooldown_until IS NULL OR cooldown_until<=?) AND (last_at IS NULL OR last_at<=?)
-      ORDER BY (attempts=0) DESC, CASE WHEN ? THEN coalesce(last_at,'') END ASC,
-      (hits+1.0)/(attempts+2.0) DESC, coalesce(last_at,'') ASC LIMIT 12`,
-      started,new Date(Date.now()-30*60000).toISOString(),Number(Date.now()/86400000|0)%3===0?1:0);
+      AND (country='' OR instr(','||?||',',','||country||',')>0)
+      AND NOT EXISTS (SELECT 1 FROM source_backoff b WHERE b.until_at>? AND substr(s.url,9)||'/' LIKE b.host||'/%')
+      ORDER BY CASE WHEN ? THEN coalesce(last_at,'') END ASC,
+      CASE WHEN country='FR' AND kind<>'registry' THEN 0
+        WHEN country='FR' OR kind='registry' THEN 1 ELSE 2 END,
+      (attempts=0) DESC,(hits+1.0)/(attempts+2.0) DESC,coalesce(last_at,'') ASC LIMIT 12`,
+      started,new Date(Date.now()-15*60000).toISOString(),settings.countries,started,Number(exploration));
     await env.DB.batch([
-      q(env,"UPDATE agent_runs SET state='Interrompu',finished_at=? WHERE state='En cours' AND started_at<?",
+      q(env,"UPDATE agent_runs SET state='Interrompu',finished_at=? WHERE kind IN ('Manuel','Planifié') AND state='En cours' AND started_at<?",
         started,new Date(Date.now()-120000).toISOString()),
       q(env,'INSERT INTO agent_runs(id,kind,state,started_at) VALUES (?,?,?,?)',id,manual?'Manuel':'Planifié','En cours',started),
     ]);
@@ -244,8 +269,8 @@ export async function search(env,{manual=false,slot,actor='cron'}={}) {
     const messages=[];
     const prior=(await row(env,"SELECT count FROM quota_usage WHERE day=? AND unit='source'",day()))?.count??0;
     for (const source of sources) {
-      if(requests>=1||prior+requests*2>=SOURCE_LIMIT) break;
-      if(!approvedSource(env,source.url)|| (source.kind==='registry'&&!list(settings.countries).includes('FR'))) continue;
+      if(requests>=1||prior>=settings.source_limit) break;
+      if(!approvedSource(env,source.url)) continue;
       const target=new URL(source.url);
       const searchable=source.kind==='directory'&&target.searchParams.get('muezza_search')==='1';
       target.searchParams.delete('muezza_search');
@@ -258,29 +283,30 @@ export async function search(env,{manual=false,slot,actor='cron'}={}) {
       }
       if(source.kind==='registry') {
         target.searchParams.set('q',query.query);target.searchParams.set('per_page','4');
+        target.searchParams.set('page',String(query.page??1));
         target.searchParams.set('etat_administratif','A');
         target.searchParams.set('activite_principale','46.45Z,46.46Z,20.42Z');
       }
       requests++;
-      let hits=0, error=null, cooldown=afterDays(started,1), etag=source.etag;
+      let hits=0, error=null, cooldown=afterDays(started,1), etag=source.etag, nextPage=query.next_page??null;
       try {
         if(source.kind!=='registry'){
-          const robots=await sourceRequest(env,target.origin+'/robots.txt');
-          if (robots.ok) {
-            const rules=robotRules(await bodyLimit(robots,24000),target.pathname+target.search);
-            if(!rules.allowed) throw new Error('Chemin interdit par robots.txt');
-            if(rules.delay>86400) throw new Error('Délai robots.txt incompatible avec la fréquence');
-            if(rules.delay>0) {
-              // No immediate second request to an origin advertising a crawl delay.
-              throw new Error('Délai robots.txt détecté — utiliser une API autorisée ou un import');
-            }
-          } else if (robots.status!==404&&robots.status!==410) throw httpError(robots);
+          const robots=await sourceRobots(env,target,settings.source_limit);
+          const rules=robotRules(robots,target.pathname+target.search);
+          if(!rules.allowed) throw new Error('Chemin interdit par robots.txt');
+          if(rules.delay>0) throw new Error('Délai robots.txt détecté — utiliser une API autorisée ou un import');
         }
-        const response=await sourceRequest(env,target.href,source.kind==='registry'||searchable?null:etag);
+        const response=await sourceRequest(env,target.href,settings.source_limit,source.kind==='registry'||searchable?null:etag);
         if(response.status!==304){
           if(!response.ok) throw httpError(response);
-          const extracted=extractSource(source.kind,await bodyLimit(response,96000),source.url,brands);
-          for (const entry of extracted) {
+          const body=await bodyLimit(response,96000);
+          const extracted=extractSource(source.kind,body,source.url,brands);
+          if(source.kind==='registry') {
+            const page=query.page??1;
+            const data=JSON.parse(body);
+            nextPage=page<3&&page<data.total_pages?page+1:null;
+          }
+          for (const entry of extracted.slice(0,5)) {
             const checked=now();
             let supplier=null;
             if(entry.supplier) {
@@ -290,7 +316,7 @@ export async function search(env,{manual=false,slot,actor='cron'}={}) {
                 ON CONFLICT(supplier_id,url) DO UPDATE SET checked_at=excluded.checked_at,excerpt=excluded.excerpt`,
                 supplier.id,entry.url,checked,text(entry.excerpt,500));
             }
-            for(const item of entry.products??[]) {
+            for(const item of (entry.products??[]).slice(0,4)) {
               const name=text(item?.name,200);
               if(!name) continue;
               await run(env,`INSERT INTO products VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_url,name,brand,reference)
@@ -304,21 +330,29 @@ export async function search(env,{manual=false,slot,actor='cron'}={}) {
           }
           etag=response.headers.get('etag');
         }
-        if(source.kind==='registry'||searchable) cooldown=new Date(Date.now()+30*60000).toISOString();
+        if(source.kind==='registry'||searchable) cooldown=new Date(Date.now()+15*60000).toISOString();
       } catch(cause) {
-        errors++;error=text(cause.message,180)||'Échec réseau';cooldown=cause.retryAt??cooldown;
+        errors++;error=text(cause.message,180)||'Échec réseau';
+        if(cause.status===429||cause.status===503||cause.retryAfter) {
+          cooldown=retryAt(cause.retryAfter,source.consecutive_errors);
+          await run(env,`INSERT INTO source_backoff VALUES (?,?) ON CONFLICT(host) DO UPDATE
+            SET until_at=max(until_at,excluded.until_at)`,target.host,cooldown);
+        } else if(cause.status>=500||cause.name==='TimeoutError'||cause instanceof TypeError) {
+          cooldown=retryAt(null,source.consecutive_errors);
+        }
       }
       messages.push(source.name+' : '+(error||hits+' piste(s)'));
       const recorded=now();
       await env.DB.batch([
-        q(env,`INSERT INTO search_queries VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_id,query,country)
-          DO UPDATE SET attempted_at=excluded.attempted_at,hits=excluded.hits,error=excluded.error`,
-          uuid(),source.id,query.query,query.country,query.language,recorded,hits,error),
+        q(env,`INSERT INTO search_queries VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,query,country)
+          DO UPDATE SET attempted_at=excluded.attempted_at,hits=excluded.hits,error=excluded.error,next_page=excluded.next_page`,
+          uuid(),source.id,query.query,query.country,query.language,recorded,hits,error,nextPage),
         q(env,`UPDATE search_strategies SET attempts=attempts+1,hits=hits+?,last_at=?,last_error=?,
-          cooldown_until=?,etag=? WHERE id=?`,hits,recorded,error,cooldown,etag,source.id),
+          cooldown_until=?,etag=?,consecutive_errors=CASE WHEN ? IS NULL THEN 0 ELSE consecutive_errors+1 END WHERE id=?`,
+          hits,recorded,error,cooldown,etag,error,source.id),
       ]);
     }
-    const detail=messages.join(' · ') || (prior>=SOURCE_LIMIT?'Quota de recherche atteint':'Aucune source autorisée prête pour ce cycle');
+    const detail=messages.join(' · ') || (prior>=settings.source_limit?'Quota de recherche atteint':'Aucune source autorisée prête pour ce cycle');
     const state=requests?(errors?'Erreur':'Terminé'):'Reporté';
     await run(env,'UPDATE agent_runs SET state=?,finished_at=?,detail=?,found=? WHERE id=?',state,now(),detail,found,id);
     if(manual) await audit(env,actor,'sourcing.run',id);

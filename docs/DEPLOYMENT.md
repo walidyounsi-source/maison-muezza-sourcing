@@ -1,5 +1,8 @@
 # Hébergement, D1, planification et iPhone
 
+**Instance existante.** Cette branche part d’un état antérieur à la production. Récupérez d’abord le code et les migrations utilisés par l’instance active, puis portez les changements sur cette version avant d’utiliser ce guide. [Écart relevé dans l’audit](OPERATIONS.md#écart-entre-git-et-production)
+
+
 Ce guide prépare l’installation. Effectuer un déploiement uniquement sur autorisation du propriétaire du projet.
 
 ## Base et hébergement
@@ -17,8 +20,8 @@ Les déclencheurs dans `wrangler.jsonc` sont en UTC.
 
 | Cron | Traitement |
 | --- | --- |
-| `15 6,14 * * *` | Sourcing à 06:15 et 14:15 UTC. Un cycle par jour conserve le premier créneau. |
-| `*/30 * * * *` | Préparation de brouillons, lecture des fils Gmail CRM, relances et envoi autorisé. |
+| `*/15 * * * *` | Vérification des créneaux de sourcing toutes les 15 min UTC. |
+| `1,16,31,46 * * * *` | Préparation de brouillons, lecture des fils Gmail CRM, relances et envoi autorisé. |
 | `30 18 * * *` | Rapport glissant 24 h, rapport glissant 7 j le dimanche, nettoyage de l’état OAuth et des compteurs de connexion anciens. |
 
 Les envois fournisseurs utilisent les horaires locaux du destinataire et les plafonds journaliers calculés sur l’heure de Paris. Les tests et rapports internes partagent le plafond d’e-mails. Le toggle de suspension des envois prend effet avant un nouvel appel Gmail. Un appel déjà transmis à Gmail ne peut pas être rappelé par l’application.
@@ -33,3 +36,5 @@ curl -fsS -X POST 'http://localhost:8787/cdn-cgi/local/explorer/api/local/schedu
 ## Installation sur iPhone
 
 Ouvrir l’URL HTTPS dans Safari, appuyer sur **Partager**, puis **Sur l’écran d’accueil**. Choisir le nom Muezza Sourcing. Ouvrir l’icône et se connecter avec sa clé. La PWA affiche un écran hors connexion et ne conserve pas de messages ni de fiches CRM hors ligne.
+
+Les migrations 0010 et 0011 ajoutent les paramètres, compteurs et la vue de score. Sauvegardez la base avant toute application distante et conservez ses identifiants. Les plafonds d’envoi existants sont repris. La cadence après migration est de 15 minutes par défaut pour les deux tâches. [Audit d’exploitation](OPERATIONS.md)

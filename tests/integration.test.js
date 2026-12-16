@@ -13,7 +13,7 @@ const secret='local-test-key-'.repeat(4);
 const BASE='http://localhost:3000';
 function environment() {
   const sqlite=new DatabaseSync(':memory:');
-  for(const file of ['0001_initial.sql','0002_delivery.sql','0003_discovery.sql','0004_sessions.sql']) {
+  for(const file of ['0001_initial.sql','0002_delivery.sql','0003_discovery.sql','0004_sessions.sql','0010_operations.sql','0011_opportunity_score.sql']) {
     sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
   const db={
@@ -90,6 +90,9 @@ test('source autorisée, découverte, provenance, journal, repli et plafond',asy
   assert.equal((await search(env,{slot:'slot-fail'})).state,'Erreur');
   assert.equal((await search(env,{slot:'slot-fail'})),null);
   await run(env,'UPDATE search_strategies SET cooldown_until=NULL,last_at=NULL');
+  assert.equal((await search(env,{slot:'slot-blocked'})).state,'Reporté');
+  assert.equal(spy.mock.callCount(),1);
+  await run(env,'DELETE FROM source_backoff');
   fail=false;
   const second=await search(env,{slot:'slot-ok'});
   assert.equal(second.state,'Terminé');
@@ -143,4 +146,40 @@ test('Gmail de test simulé, plafonds, synchronisation limitée aux fils CRM et 
   await run(env,'UPDATE settings SET max_mail=1 WHERE id=1');
   assert.equal((await request(env,'/gmail/test','POST',{authorized:true},cookie)).data.sent,false);
   assert.equal(sends,1);
+});
+
+test('les créneaux de quinze minutes sont idempotents et exposent les quotas configurés',async ()=>{
+  const env=environment(),cookie=await login(env);
+  const scheduledTime=Date.UTC(2026,11,13,8,15);
+  for(const minutes of [0,0,15]) {
+    await app.scheduled({cron:'*/15 * * * *',scheduledTime:scheduledTime+minutes*60000},env);
+    await app.scheduled({cron:'1,16,31,46 * * * *',scheduledTime:scheduledTime+(minutes+1)*60000},env);
+  }
+  assert.equal((await row(env,"SELECT count(*) n FROM agent_runs WHERE kind='Planifié'")).n,2);
+  assert.equal((await row(env,"SELECT count(*) n FROM agent_runs WHERE kind='Gmail'")).n,2);
+  await run(env,'UPDATE settings SET source_limit=750,gmail_limit=350 WHERE id=1');
+  await reserve(env,'source',750);
+  const response=await request(env,'/dashboard','GET',undefined,cookie);
+  assert.equal(response.status,200);
+  assert.deepEqual(response.data.quota.map(({unit,count,limit})=>[unit,count,limit]),
+    [['source',1,750],['gmail-api',0,350],['first-contact',0,5],['sent',0,10]]);
+  assert(response.data.quota.every(item=>Date.parse(item.reset)>Date.now()));
+});
+
+test('la simulation bloque le test Gmail et une hausse nécessite une revue explicite',async t=>{
+  const env={...environment(),GMAIL_TEST_RECIPIENT:'test@example.com'};
+  const cookie=await login(env);
+  const fetchSpy=t.mock.method(globalThis,'fetch',()=>{throw new Error('appel réseau inattendu');});
+  const settings=body=>request(env,'/settings','POST',body,cookie);
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','wy.wailab@gmail.com',
+    await seal(env,{refresh:'fixture-token'}),now());
+  await run(env,'UPDATE settings SET gmail_test_at=? WHERE id=1',now());
+  assert.equal((await settings({action:'simulation',enabled:true})).status,200);
+  assert.equal((await request(env,'/gmail/test','POST',{authorized:true},cookie)).status,409);
+  assert.equal((await settings({action:'mode',mode:'automatic',authorized:true})).status,409);
+  assert.equal((await settings({action:'outreach-limits',tier:2,outreach_new:20,outreach_mail:40,authorized:true})).status,409);
+  const tier={action:'outreach-limits',tier:1,outreach_new:10,outreach_mail:20};
+  assert.equal((await settings(tier)).status,409);
+  assert.equal((await settings({...tier,authorized:true})).data.outreach_mail,20);
+  assert.equal(fetchSpy.mock.callCount(),0);
 });

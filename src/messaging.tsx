@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { CirclePause, Mail, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CirclePause, Mail, RefreshCw } from 'lucide-react';
+import {BudgetStatus,demoQuota,QuotaCards} from './quotas';
 import { api, Area, Badge, type Data, Empty, Feedback, Field, Form, formatDate, Loading, Modal, PageHead, Section, Select, statusTone, useAction, useData } from './ui';
 
 const statuses:Record<string,string>={draft:'Brouillon',approved:'Validé',sent:'Envoyé',cancelled:'Annulé',uncertain:'À vérifier',sending:'En cours'};
@@ -78,13 +79,23 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
           <Field label="Focus de recherche" name="focus" value={s.focus} placeholder="Caudalie, Nuxe hôtels et spas…"/>
           <Field label="Pays actifs (codes ISO séparés par des virgules)" name="countries" value={s.countries}/>
           <Field label="Prix unitaire cible indicatif (€)" name="target_price" value={s.target_price??''} type="number" step=".01" min={0}/>
-          <Select label="Cycles quotidiens" name="cycles" value={s.cycles}><option value={1}>Un cycle</option><option value={2}>Deux cycles</option></Select>
-          <Field label="Nouveaux fournisseurs par jour" name="max_new" type="number" value={s.max_new} min={1} max={5} required/>
-          <Field label="E-mails et relances par jour" name="max_mail" type="number" value={s.max_mail} min={1} max={10} required/>
+          <Select label="Intervalle de recherche" name="source_minutes" value={s.source_minutes??15}>
+            {[15,30,60,120,360,720,1440].map(n=><option key={n} value={n}>{n<60?n+' min':n/60+' h'}</option>)}
+          </Select>
+          <Select label="Intervalle de vérification Gmail" name="gmail_minutes" value={s.gmail_minutes??15}>
+            {[15,30,60,120].map(n=><option key={n} value={n}>{n<60?n+' min':n/60+' h'}</option>)}
+          </Select>
+          <Field label="Recherches de fournisseurs par jour" name="source_limit" type="number" value={s.source_limit??300} min={1} max={1000} required/>
+          <Field label="Opérations de messagerie par jour" name="gmail_limit" type="number" value={s.gmail_limit??1000} min={1} max={1000} required/>
         </div>
         <Area label="Signature" name="signature" value={s.signature}/>
       </Form></div>
     </Section>}
+    {tab==='pilotage'&&<div className="spaced"><Section title="Qualification pour la prospection">
+      <div className="padded"><Form busy={isDemo||!isAdmin||a.busy} onSubmit={form=>call('/settings',{action:'qualification',threshold:form.get('threshold')})}>
+        <Field label="Score commercial minimum sur 100 pour un premier contact" name="threshold" type="number" min={0} max={100} value={s.opportunity_threshold??0} required/>
+      </Form></div>
+    </Section></div>}
     {tab==='gmail'&&<div className="split">
       <Section title="Compte Maison Muezza" action={<Badge tone={value.connected?'green':'neutral'}>{value.connected?'Connecté':'Déconnecté'}</Badge>}>
         <div className="padded stack"><strong>wy.wailab@gmail.com</strong>
@@ -94,7 +105,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
             <button className="btn primary" disabled={!value.configured||!isAdmin||isDemo||a.busy} onClick={()=>void a.act(async()=>{
               const result=await api('/gmail/connect','POST',{});location.assign(result.url);
             })}>Connecter Gmail</button>
-            <button className="btn" disabled={!value.connected||!value.testRecipientConfigured||!isAdmin||a.busy} onClick={()=>void a.act(async()=>{
+            <button className="btn" disabled={s.simulation||!value.connected||!value.testRecipientConfigured||!isAdmin||a.busy} onClick={()=>void a.act(async()=>{
               if(!confirm('Envoyer un message à l’adresse de test configurée côté serveur ?'))return;
               const result=await api('/gmail/test','POST',{authorized:true});r.refresh();
               if(!result?.sent)throw new Error('Envoi de test non confirmé.');
@@ -120,18 +131,33 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
         </div>
       </Section>
     </div>}
-    {tab==='quotas'&&<div className="split">
-      <Section title="Quotas et fonctionnement" action={<Badge tone="green"><ShieldCheck size={14}/> Mode gratuit</Badge>}>
-        <div className="action-list">{[['Sources HTTP','24 requêtes / jour'],['Gmail API','300 appels / jour'],['Gmail envois',s.max_mail+' / jour'],
-          ['Nouveaux fournisseurs contactés',s.max_new+' / jour'],['Gmail tests','2 / jour'],['Workers Free','100 000 requêtes / jour'],
-          ['D1 Free','5 M lignes lues et 100 000 écrites / jour, 5 Go par compte']].map(([label,limit])=>
-          <div key={label}><span>{label}</span><strong>{limit}</strong></div>)}</div>
-      </Section><Section title="Connectivité des sources"><div className="padded stack">
-        <p>Annuaire des Entreprises : {value.registry?'activé':'désactivé'}.</p>
-        <p>Domaines HTTPS autorisés : {value.allowedSources.join(', ')||'aucun domaine ajouté'}.</p>
-        <p className="muted">Consultez le tableau de bord pour la consommation interne. Le compte Cloudflare doit rester sur Workers Free.</p>
-      </div></Section>
-    </div>}
+    {tab==='quotas'&&<>
+      <Section title="Quotas internes configurables" action={<Badge tone={s.automation_paused?'neutral':'green'}>{s.automation_paused?'Automatisation suspendue':'Automatisation planifiée'}</Badge>}>
+        <QuotaCards quotas={isDemo?demoQuota:value.quota}/>
+      </Section>
+      <div className="split spaced">
+        <Section title="Limites des services"><div className="padded stack">
+          <strong><BudgetStatus demo={isDemo}/></strong>
+          <p>Workers Free · 100 000 requêtes dynamiques par jour. D1 Free · 5 millions de lignes lues et 100 000 lignes écrites par jour.</p>
+          <p>Gmail API · 15 000 unités de quota par minute et par utilisateur. Les limites d’envoi de la boîte Gmail s’appliquent séparément.</p>
+          <p>Annuaire des Entreprises · {value.registry?'activé':'désactivé'}. Domaines autorisés · {value.allowedSources.join(', ')||'aucun domaine ajouté'}.</p>
+        </div></Section>
+        <Section title="Progression des envois"><div className="padded stack">
+          <button className="btn" disabled={isDemo||!isAdmin||a.busy} onClick={()=>call('/settings',{action:'simulation',enabled:!s.simulation})}>
+            {s.simulation?'Quitter la simulation':'Activer la simulation sans envoi'}
+          </button>
+          <p className="muted">Vérifiez les incidents, les rejets et les oppositions avant de passer au palier suivant. Les données de placement en spam sont indisponibles.</p>
+          <Form busy={isDemo||!isAdmin||a.busy} onSubmit={form=>call('/settings',{action:'outreach-limits',...Object.fromEntries(form),authorized:form.has('authorized')})}>
+            <Select name="tier" label="Palier" value={s.outreach_tier??0}>
+              {['5 / 10','10 / 20','20 / 40','30 / 60','50 / 100'].map((limits,i)=><option key={i} value={i} disabled={i>(s.outreach_tier??0)+1}>{limits}</option>)}
+            </Select>
+            <Field label="Nouveaux contacts par jour" name="outreach_new" type="number" min={1} max={50} value={s.outreach_new??s.max_new} required/>
+            <Field label="Total des envois par jour" name="outreach_mail" type="number" min={1} max={100} value={s.outreach_mail??s.max_mail} required/>
+            <label className="checkbox"><input type="checkbox" name="authorized"/> J’ai vérifié les indicateurs disponibles et je valide cette augmentation.</label>
+          </Form>
+        </div></Section>
+      </div>
+    </>}
     {tab==='exclusions'&&<div className="split">
       <Section title="Ajouter une exclusion"><div className="padded">
         <Form busy={isDemo||a.busy} onSubmit={form=>call('/settings/suppression',Object.fromEntries(form),'Exclusion enregistrée.')}>

@@ -1,6 +1,7 @@
 import {AppError,audit,q,readBody,row,rows,run} from './db.js';
 import {BLOCKED_STATUS,CHECKS,draft,email,list,makeQueries,now,text,url,uuid} from './domain.js';
 import {completeOAuth,disconnect,gmailConfigured,gmailCycle,queue,startOAuth,suppress,testMail} from './gmail.js';
+import {due,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
 import {overview,reports} from './overview.js';
 import {sameOrigin,session,sessionCookie,sha64,signIn} from './security.js';
 import {approvedSource,saveSupplier,search} from './sourcing.js';
@@ -46,10 +47,30 @@ async function updateSettings(env,b,actor) {
   } else if(b.action==='report-mail') {
     admin(actor);
     await run(env,'UPDATE settings SET report_mail=? WHERE id=1',Number(b.enabled===true));
+  } else if(b.action==='qualification') {
+    admin(actor);
+    await run(env,'UPDATE settings SET opportunity_threshold=? WHERE id=1',count(b.threshold,0,100));
+  } else if(b.action==='simulation') {
+    admin(actor);
+    await run(env,'UPDATE settings SET simulation=?,sending_paused=1 WHERE id=1',Number(b.enabled===true));
+  } else if(b.action==='outreach-limits') {
+    admin(actor);
+    const tier=count(b.tier,0,TIERS.length-1);
+    const [maxNew,maxMail]=TIERS[tier];
+    const newLimit=count(b.outreach_new,1,maxNew),mailLimit=count(b.outreach_mail,newLimit,maxMail);
+    if(tier>settings.outreach_tier+1) throw new AppError(409,'Progressez par paliers successifs');
+    if(tier>settings.outreach_tier || newLimit>(settings.outreach_new??settings.max_new) || mailLimit>(settings.outreach_mail??settings.max_mail)) {
+      const health=await row(env,`SELECT (SELECT count(*) FROM outreach_queue WHERE status IN ('uncertain','sending')) unresolved,
+        (SELECT count(*) FROM email_messages WHERE classification='Adresse invalide' AND received_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 days')) rejected`);
+      if(b.authorized!==true||!settings.gmail_test_at||settings.send_fault||health.unresolved||health.rejected>=2||
+         !await row(env,'SELECT id FROM gmail_connection WHERE id=1'))
+        throw new AppError(409,'Vérifiez Gmail, les incidents et l’historique avant de confirmer l’augmentation');
+    }
+    await run(env,'UPDATE settings SET outreach_tier=?,outreach_new=?,outreach_mail=? WHERE id=1',tier,newLimit,mailLimit);
   } else if(b.action==='mode') {
     admin(actor);
     if(!['manual','review','automatic'].includes(b.mode)) throw new AppError(400,'Mode inconnu');
-    if(b.mode!=='manual'&&(!settings.gmail_test_at||settings.send_fault||settings.automation_paused||
+    if(b.mode!=='manual'&&(!settings.gmail_test_at||settings.send_fault||settings.automation_paused||settings.simulation||
       !await row(env,'SELECT id FROM gmail_connection WHERE id=1')||b.authorized!==true))
       throw new AppError(409,'Connexion, test Gmail et autorisation explicite requis. Vérifiez les suspensions.');
     if(b.mode!=='manual'&&await row(env,"SELECT id FROM outreach_queue WHERE status IN ('uncertain','sending') LIMIT 1"))
@@ -58,9 +79,13 @@ async function updateSettings(env,b,actor) {
   } else {
     const countries=[...new Set(list(b.countries).map(c=>c.toUpperCase()))].slice(0,40);
     if(!countries.every(c=>/^[A-Z]{2}$/.test(c))) throw new AppError(400,'Utilisez des codes pays ISO à deux lettres');
-    await run(env,`UPDATE settings SET cycles=?,max_new=?,max_mail=?,signature=?,countries=?,target_price=?,focus=? WHERE id=1`,
-      count(b.cycles,1,2),count(b.max_new,1,5),count(b.max_mail,1,10),text(b.signature,350)||'L’équipe Maison Muezza',
-      countries.join(','),numeric(b.target_price),text(b.focus,160));
+    const sourceMinutes=count(b.source_minutes??settings.source_minutes,15,1440);
+    const gmailMinutes=count(b.gmail_minutes??settings.gmail_minutes,15,120);
+    if(![15,30,60,120,360,720,1440].includes(sourceMinutes)||![15,30,60,120].includes(gmailMinutes))
+      throw new AppError(400,'Fréquence non prise en charge');
+    await run(env,`UPDATE settings SET source_minutes=?,gmail_minutes=?,source_limit=?,gmail_limit=?,signature=?,countries=?,target_price=?,focus=? WHERE id=1`,
+      sourceMinutes,gmailMinutes,count(b.source_limit??settings.source_limit,1,1000),count(b.gmail_limit??settings.gmail_limit,1,1000),
+      text(b.signature,350)||'L’équipe Maison Muezza',countries.join(','),numeric(b.target_price),text(b.focus,160));
   }
   await audit(env,actor.role,'settings.update',text(b.action,80));
   return row(env,'SELECT * FROM settings WHERE id=1');
@@ -69,7 +94,7 @@ async function updateSettings(env,b,actor) {
 async function supplierRoute(env,id,method,b,actor) {
   if(method==='GET') {
     const supplier=await findSupplier(env,id);
-    return {supplier,
+    return {supplier,opportunityScore:await row(env,'SELECT * FROM supplier_opportunity_scores WHERE id=?',id),
       sources:await rows(env,'SELECT * FROM supplier_sources WHERE supplier_id=? ORDER BY checked_at DESC LIMIT 40',id),
       check:await rows(env,"SELECT * FROM compliance_checks WHERE owner_type='supplier' AND owner_id=?",id),
       docs:await rows(env,'SELECT * FROM documents WHERE supplier_id=? ORDER BY created_at DESC LIMIT 30',id),
@@ -157,7 +182,9 @@ async function api(env,request,path,params,actor,ctx) {
 
   if(path==='/sourcing'&&get) {
     const settings=await row(env,'SELECT * FROM settings WHERE id=1');
-    return {sources:await rows(env,'SELECT * FROM search_strategies ORDER BY active DESC,name LIMIT 60'),
+    return {sources:await rows(env,`SELECT s.*,nullif(max(coalesce(s.cooldown_until,''),coalesce(b.until_at,'')),'') available_at
+      FROM search_strategies s LEFT JOIN source_backoff b ON substr(s.url,9)||'/' LIKE b.host||'/%'
+      ORDER BY s.active DESC,s.name LIMIT 60`),
       leads:await rows(env,"SELECT * FROM search_results ORDER BY created_at DESC LIMIT 70"),
       queries:await rows(env,'SELECT * FROM search_queries ORDER BY attempted_at DESC LIMIT 30'),
       runs:await rows(env,"SELECT * FROM agent_runs WHERE kind IN ('Manuel','Planifié') ORDER BY started_at DESC LIMIT 30"),
@@ -174,11 +201,13 @@ async function api(env,request,path,params,actor,ctx) {
     const name=text(b.name,160),target=approvedSource(env,b.url),kind=text(b.kind,20),permission=text(b.permission,350);
     if(!name||!target||!['html','rss','sitemap','directory'].includes(kind)||!permission)
       throw new AppError(400,'Nom, droit d’accès documenté et URL HTTPS dans SOURCE_HOSTS requis');
+    const country=text(b.country,10).toUpperCase();
+    if(country&&!/^[A-Z]{2}$/.test(country)) throw new AppError(400,'Code pays ISO invalide');
     const id=validId(b.id)||uuid();
-    await run(env,`INSERT INTO search_strategies(id,name,kind,url,permission,active) VALUES (?,?,?,?,?,?)
+    await run(env,`INSERT INTO search_strategies(id,name,kind,url,permission,active,country) VALUES (?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET name=excluded.name,permission=excluded.permission,active=excluded.active,
-      kind=excluded.kind,url=excluded.url,etag=CASE WHEN url=excluded.url THEN etag ELSE NULL END`,
-      id,name,kind,target,permission,b.active===false||b.active===0?0:1).catch(error=>{
+      kind=excluded.kind,url=excluded.url,country=excluded.country,etag=CASE WHEN url=excluded.url THEN etag ELSE NULL END`,
+      id,name,kind,target,permission,b.active===false||b.active===0?0:1,country).catch(error=>{
       if(/UNIQUE/i.test(error.message)) throw new AppError(409,'Source déjà enregistrée');throw error;
     });
     await audit(env,actor.role,'sourcing.source',id);
@@ -215,12 +244,15 @@ async function api(env,request,path,params,actor,ctx) {
     return {ok:true};
   }
 
-  if(path==='/settings'&&get) return {settings:await row(env,'SELECT * FROM settings WHERE id=1'),
+  if(path==='/settings'&&get) {
+    const settings=await row(env,'SELECT * FROM settings WHERE id=1');
+    return {settings,quota:await quotas(env,settings),
     configured:gmailConfigured(env),testRecipientConfigured:Boolean(email(env.GMAIL_TEST_RECIPIENT)),
     connected:Boolean(await row(env,'SELECT id FROM gmail_connection WHERE id=1')),
     allowedSources:list(env.SOURCE_HOSTS),registry:env.ENABLE_FR_REGISTRY==='1',
     suppression:await rows(env,'SELECT * FROM suppression_list ORDER BY created_at DESC LIMIT 100'),
     audit:actor.role==='admin'?await rows(env,'SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 30'):[]};
+  }
   if(path==='/settings'&&post) return updateSettings(env,b,actor);
   if(path==='/settings/suppression'&&post) {
     const kind=b.kind;
@@ -425,14 +457,14 @@ export default {
   async scheduled(event,env){
     const date=new Date(event.scheduledTime), settings=await row(env,'SELECT * FROM settings WHERE id=1');
     if(settings.automation_paused) return;
-    if(event.cron==='15 6,14 * * *'&&(settings.cycles===2||date.getUTCHours()===6)) {
-      await search(env,{slot:'sourcing:'+date.toISOString().slice(0,13)});
+    if(event.cron===SOURCE_CRON&&due(date,settings.source_minutes)) {
+      await search(env,{slot:'sourcing:'+date.toISOString().slice(0,16)});
     } else if(event.cron==='30 18 * * *') {
       await reports(env,date,{scheduled:true});
       await env.DB.batch([
         q(env,'DELETE FROM oauth_states WHERE expires_at<?',now()),
         q(env,"DELETE FROM quota_usage WHERE unit LIKE 'login:%' AND day<?",date.toISOString().slice(0,10)),
       ]);
-    } else if(event.cron==='*/30 * * * *') await gmailCycle(env);
+    } else if(event.cron===GMAIL_CRON&&due(date,settings.gmail_minutes,1)) await gmailCycle(env,{slot:'gmail:'+date.toISOString().slice(0,16)});
   },
 };

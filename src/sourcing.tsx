@@ -21,8 +21,9 @@ export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boole
     <div className="tabs">{['Sources','Pistes','Requêtes','Journal'].map(v=><button key={v} onClick={()=>setTab(v)} className={v===tab?'active':''}>{v}</button>)}</div>
     {tab==='Sources'&&<Section title="Sources autorisées" action={<button className="btn" disabled={isDemo||!isAdmin} onClick={()=>{setSourceLead(null);setDialog('source');}}><Plus size={16}/> Source</button>}>
       {data.sources.length?<div className="stack padded">{data.sources.map((s:Data)=>
-        <div key={s.id} className="record row"><span><strong>{s.name}</strong><small>{s.kind} · {s.hits} pistes · {formatDate(s.last_at,true)}</small>
-          <LinkOut href={s.url}>{s.url}</LinkOut><small>{s.permission}</small>{s.last_error&&<small>{s.last_error}</small>}</span>
+        <div key={s.id} className="record row"><span><strong>{s.name}</strong><small>{s.kind}{s.country?' · '+country(s.country):''} · {s.hits} pistes · {s.attempts} tentatives</small>
+          <LinkOut href={s.url}>{s.url}</LinkOut><small>{s.permission}</small><small>Dernier résultat · {s.last_error||(s.last_at?'Collecte terminée':'En attente')} · {formatDate(s.last_at,true)}</small>
+          {s.active&&s.available_at&&new Date(s.available_at)>new Date()&&<small>Reprise possible · {formatDate(s.available_at,true)}</small>}</span>
           <button className="btn" onClick={()=>void a.act(async()=>{await api('/sourcing/source','PATCH',{id:s.id,active:!s.active});r.refresh();})} disabled={!isAdmin||a.busy}>
             {s.active?<Pause size={15}/>:<Play size={15}/>} {s.active?'Suspendre':'Activer'}</button>
         </div>)}</div>:<Empty icon={<Globe2 size={22}/>}>{data.registry?'L’Annuaire des Entreprises apparaît après le premier cycle.':'Aucune source automatique autorisée. Activez le registre français ou ajoutez un domaine autorisé.'}</Empty>}
@@ -53,6 +54,7 @@ export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boole
         <Field label="Adresse HTTPS" name="url" value={dialog==='source'?sourceLead?.url:undefined} type="url" required/>
         {dialog==='source'?<>
           <Select label="Connecteur" name="kind"><option value="html">Page HTML</option><option value="rss">RSS ou Atom</option><option value="sitemap">Sitemap</option><option value="directory">Flux JSON fournisseurs</option></Select>
+          <Field label="Pays ciblé (code ISO facultatif)" name="country" placeholder="FR"/>
           <Field label="Conditions vérifiées ou autorisation de la source" name="permission" required/>
         </>:<Area label="Contexte ou recommandation" name="excerpt"/>}
       </Form>
@@ -118,7 +120,7 @@ export function Reports({isDemo}:{isDemo:boolean}){
         <div className="stack padded"><p>{item.payload.recommendation}</p>
           {item.payload.leads.map((lead:Data)=><LinkOut key={lead.url} href={lead.url}>{lead.title}</LinkOut>)}
           {item.payload.gems.map((gem:Data,i:number)=><span key={i}>{gem.title} · {gem.confirmed?'Offre confirmée':'Piste'}</span>)}
-          {item.payload.quota.map((entry:Data)=><small key={entry.unit}>{entry.unit} · {item.payload.limits[entry.unit]-entry.count} restants</small>)}
+          {item.payload.quota.map((entry:Data)=><small key={entry.unit}>{entry.unit==='gmail-api'?'Opérations de messagerie':'Recherches de fournisseurs'} · {Math.max(0,item.payload.limits[entry.unit]-entry.count)} restants</small>)}
           {item.payload.runs.filter((run:Data)=>run.state==='Erreur').map((run:Data,i:number)=><small key={i}>{run.detail}</small>)}
         </div>
       </Section>)}</div>}
