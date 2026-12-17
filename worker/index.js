@@ -373,8 +373,9 @@ async function api(env,request,path,params,actor,ctx) {
       const optOut=fr?'Pour ne plus être contacté, répondez « stop ».':
         'If you’d prefer not to hear from us again, just reply “stop”.';
       const updatedBody=/\bstop\b/i.test(body)?body:body+'\n\n'+optOut;
+      const {signature}=await row(env,'SELECT signature FROM settings WHERE id=1');
       const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,held=?,updated_at=?,approval_at=?
-        WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signedBody(updatedBody),status,Number(status==='draft'),now(),status==='approved'?now():null,id,item.updated_at);
+        WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signedBody(updatedBody,signature),status,Number(status==='draft'),now(),status==='approved'?now():null,id,item.updated_at);
       if(!update.meta.changes) throw new AppError(409,'Le statut du message a changé');
     }
     await audit(env,actor.role,'outreach.'+text(b.action,50),id);

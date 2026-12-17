@@ -3,7 +3,7 @@
 ## Références
 
 - Déploiement source du 15 décembre 2026 à 23 h 18, heure de Paris. L’archive anonymisée `muezza.zip` porte la référence `28ba6db16beb9167c006deb6f5c4ca3da21ac3b6`. Le ZIP contient les fichiers et les neuf migrations, sans objets Git, secrets, export D1 ni données personnelles.
-- Import local de l’archive au commit `92d978f`, sur `integration/cloudflare-production`. Optimisations reportées depuis `da24727` et `5ea3086`. La branche est locale. La PR brouillon #1 montre toujours la branche d’optimisation antérieure.
+- Import local de l’archive au commit `92d978f`. La PR #1 contient le code unifié depuis `2c2cb2c`, sur `feat/sourcing-optimisation` vers `main`.
 
 ## Intégration et vérifications
 
@@ -18,4 +18,6 @@ Le dépôt GitHub actuel reste public à la demande du propriétaire pour le par
 
 ## Reprise suivante
 
-Le prochain jalon est de vérifier que Cloudflare ne surveille pas la branche de la PR brouillon, puis de publier la mise à jour contrôlée sur le dépôt de référence public. La validation se poursuit sur une copie privée et isolée de D1 avec Gmail et les autres sorties réseau neutralisés. La vérification de la facturation du compte reste à confirmer dans Cloudflare. La production nécessite la sauvegarde, les paramètres privés injectés hors Git et une autorisation explicite. Aucun envoi réel, changement Cloudflare ni publication de cette branche. [Plan de reprise](docs/REPRISE_PRODUCTION.md)
+Le propriétaire a confirmé Workers Free. Un signet Time Travel a été relevé et un export chiffré a été déchiffré puis restauré dans SQLite en mémoire. Après 0010 et 0011, toutes les valeurs des colonnes préexistantes des 32 tables sont conservées. Intégrité, clés étrangères et lecture de la vue de notation vérifiées. La sauvegarde et sa clé sont privées dans l’environnement de travail.
+
+La messagerie reprend la signature de la base pour les brouillons, les modifications et les envois. L’adresse du compte Gmail connecté et la signature sont présentes en production. Au déploiement, injecter cette adresse comme variable privée `GMAIL_ACCOUNT`, conserver les autres liaisons et cibler la vraie base D1. Obtenir l’autorisation du propriétaire pour le SHA de la PR. Relever un signet frais et suspendre les envois avant de migrer et de basculer le trafic. [Plan de reprise](docs/REPRISE_PRODUCTION.md)

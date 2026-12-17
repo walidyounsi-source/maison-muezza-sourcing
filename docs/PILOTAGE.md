@@ -4,8 +4,8 @@
 
 | Service | Rôle | Référence vérifiée |
 | --- | --- | --- |
-| GitHub | Source de référence du code, des migrations et de l’historique de revue. | `walidyounsi-source/maison-muezza-sourcing` est public. `main` est au commit d’initialisation. La [PR brouillon #1](https://github.com/walidyounsi-source/maison-muezza-sourcing/pull/1) vise encore l’ancienne branche d’optimisation. |
-| Codex Cloud | Espace de travail pour modifier, bâtir et tester le code. | L’intégration est dans la branche locale `integration/cloudflare-production`. Voir [PROJECT_STATUS.md](../PROJECT_STATUS.md). |
+| GitHub | Source de référence du code, des migrations et de l’historique de revue. | La [PR brouillon #1](https://github.com/walidyounsi-source/maison-muezza-sourcing/pull/1) propose la version unifiée de `feat/sourcing-optimisation` pour `main` dans le dépôt public. |
+| Codex Cloud | Espace de travail pour modifier, bâtir et tester le code. | Reprendre sur le SHA de la branche GitHub de la PR. Voir [PROJECT_STATUS.md](../PROJECT_STATUS.md). |
 | Cloudflare | Héberge le Worker `muezza-sourcing`. Sa liaison `DB` permet au Worker d’utiliser la base D1 `muezza`. | Version active `00f7eea8-b73e-46f3-8f69-c27b0a1e7dc4`. Le journal D1 contient les migrations 0001 à 0009. |
 
 D1 est la base SQLite hébergée par Cloudflare. Elle contient notamment les fournisseurs, les paramètres, les historiques et le suivi de la messagerie. Les fichiers SQL versionnés dans Git décrivent l’évolution de sa structure.

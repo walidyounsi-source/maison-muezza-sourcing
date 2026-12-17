@@ -98,13 +98,12 @@ async function gmail(env,token,path,method='GET',body) {
 }
 
 const messageID=id=>id+'@muezza-sourcing.invalid';
-export const SIGNATURE='Prénom - Co-founder de Maison Muezza';
-export function signedBody(body) {
-  const clean=body.split('\n').filter(line=>![SIGNATURE,'L’équipe Maison Muezza'].includes(line.trim())).join('\n').trim();
-  return clean+'\n\n'+SIGNATURE;
+export function signedBody(body,signature='L’équipe Maison Muezza') {
+  const clean=body.split('\n').filter(line=>![signature,'Prénom - Co-founder de Maison Muezza','L’équipe Maison Muezza'].includes(line.trim())).join('\n').trim();
+  return clean+'\n\n'+signature;
 }
 
-export function mime(item,parent,sender) {
+export function mime(item,parent,sender,signature) {
   const iso64=value=>encode(value).replace(/-/g,'+').replace(/_/g,'/');
   const encoded=value=>{const s=iso64(value);return s+'='.repeat((4-s.length%4)%4);};
   const subject=text(item.subject,150).replace(/[\r\n]/g,' ');
@@ -112,15 +111,16 @@ export function mime(item,parent,sender) {
     'Message-ID: <'+messageID(item.id)+'>','MIME-Version: 1.0','Content-Type: text/plain; charset=UTF-8',
     'Content-Transfer-Encoding: base64'];
   if(parent) headers.push('In-Reply-To: <'+messageID(parent.id)+'>','References: <'+messageID(parent.id)+'>');
-  return encode(headers.join('\r\n')+'\r\n\r\n'+(encoded(signedBody(item.body)).match(/.{1,76}/g)||[]).join('\r\n'));
+  return encode(headers.join('\r\n')+'\r\n\r\n'+(encoded(signedBody(item.body,signature)).match(/.{1,76}/g)||[]).join('\r\n'));
 }
 
 export async function queue(env,{supplier,kind='initial',parent=null,content,recipient,reportId=null,at=now()}) {
   const id=uuid(), created=now();
+  const {signature}=await row(env,'SELECT signature FROM settings WHERE id=1');
   const result=await run(env,`INSERT INTO outreach_queue
     (id,supplier_id,parent_id,recipient,kind,subject,body,status,scheduled_at,created_at,updated_at,report_id)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
-    id,supplier?.id??null,parent?.id??null,recipient||supplier.email,kind,text(content.subject,150),signedBody(text(content.body,8000)),
+    id,supplier?.id??null,parent?.id??null,recipient||supplier.email,kind,text(content.subject,150),signedBody(text(content.body,8000),signature),
     'draft',at,created,created,reportId);
   return result.meta.changes?id:null;
 }
@@ -327,7 +327,7 @@ async function dispatch(env,token,item,settings,supplier,parent) {
     return false;
   }
   try {
-    const response=await gmail(env,token,'/messages/send','POST',{raw:mime(item,parent,gmailAccount(env)),
+    const response=await gmail(env,token,'/messages/send','POST',{raw:mime(item,parent,gmailAccount(env),gate.signature),
       ...(parent?.gmail_thread?{threadId:parent.gmail_thread}:{})});
     if(item.kind==='test') await gmail(env,token,'/messages/'+encodeURIComponent(response.id)+'?format=minimal');
     await finalize(env,item,response);
@@ -373,7 +373,7 @@ export async function firstContact(env,id,ctx){
     AND NOT EXISTS (SELECT 1 FROM suppression_list x WHERE (x.kind='supplier' AND x.value=s.id)
       OR (x.kind='email' AND x.value=s.email) OR (x.kind='domain' AND x.value=s.domain))`,id);
   if(!supplier)return;
-  const message=await queue(env,{supplier,content:draft(supplier,SIGNATURE)});
+  const message=await queue(env,{supplier,content:draft(supplier,settings.signature)});
   if(!message)return;
   await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=? AND status=?",id,supplier.status);
   if(settings.mode==='automatic'&&!settings.simulation&&sendingWindow(supplier.country,JSON.parse(supplier.details).timezone)){

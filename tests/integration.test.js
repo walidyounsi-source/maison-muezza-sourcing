@@ -161,7 +161,7 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   const id=(await post('/suppliers',sample)).data.id;
   const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
   await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
-  await run(env,"UPDATE settings SET gmail_test_at=?,mode='review',sending_paused=0",now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='review',sending_paused=0,signature='Équipe de test'",now());
   const parent=await queue(env,{supplier,content:{subject:'Demande',body:'Bonjour'}});
   await run(env,"UPDATE outreach_queue SET status='sent',sent_at=?,gmail_thread='fil' WHERE id=?",now(),parent);
   await run(env,"INSERT INTO email_threads(gmail_id,supplier_id,updated_at) VALUES ('fil',?,?)",id,now());
@@ -188,8 +188,8 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   assert.equal(sent[0].threadId,'fil');
   const raw=Buffer.from(sent[0].raw,'base64url').toString();
   const body=Buffer.from(raw.split('\r\n\r\n')[1],'base64').toString();
-  assert.match(body,/Merci ![\s\S]*Prénom - Co-founder de Maison Muezza$/);
-  assert.equal(body.split('Prénom').length,2);
+  assert.match(body,/Merci ![\s\S]*Équipe de test$/);
+  assert.equal(body.split('Équipe de test').length,2);
   const {events}=(await get('/notifications')).data;
   assert.equal(events.filter(e=>e.route.endsWith('inbox')).length,1);
   assert.match(events[0].title,/envoyé/);

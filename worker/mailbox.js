@@ -15,7 +15,7 @@ const boxes={
 
 export function delivery(env){
   return row(env,`SELECT mode,coalesce(outreach_mail,max_mail) AS max_mail,coalesce(outreach_new,max_new) AS max_new,
-    simulation,gmail_minutes,opportunity_threshold,sending_paused,automation_paused,gmail_test_at,send_fault,gmail_checked_at,
+    signature,simulation,gmail_minutes,opportunity_threshold,sending_paused,automation_paused,gmail_test_at,send_fault,gmail_checked_at,
     EXISTS(SELECT 1 FROM gmail_connection) AS connected FROM settings WHERE id=1`);
 }
 

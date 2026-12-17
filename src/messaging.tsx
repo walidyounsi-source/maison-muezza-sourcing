@@ -99,7 +99,7 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
       }}>
         <Field label="Objet" name="subject" value={edit.subject} required/>
         <label className="field">Message<textarea name="body" rows={12} required maxLength={8000}
-          defaultValue={edit.body.replace(/\s*Prénom - Co-founder de Maison Muezza\s*$/,'')}/></label>
+          defaultValue={d?.signature && edit.body.endsWith('\n'+d.signature)?edit.body.slice(0,-d.signature.length).trimEnd():edit.body}/></label>
         <div className="page-actions">
           <button type="submit" className="btn" value="save" disabled={a.busy}>Enregistrer le brouillon</button>
           <button type="submit" className="btn primary" value="approve" disabled={a.busy}>Valider l’envoi</button>
@@ -145,7 +145,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
           <Field label="Recherches de fournisseurs par jour" name="source_limit" type="number" value={s.source_limit??300} min={1} max={1000} required/>
           <Field label="Opérations de messagerie par jour" name="gmail_limit" type="number" value={s.gmail_limit??1000} min={1} max={1000} required/>
         </div>
-        <p>Signature automatique · Prénom - Co-founder de Maison Muezza</p>
+        <p>Signature automatique · {s.signature}</p>
       </Form></div>
     </Section>}
     {tab==='pilotage'&&<div className="spaced"><Section title="Qualification pour la prospection">
