@@ -1,0 +1,37 @@
+ALTER TABLE settings ADD COLUMN continuous INTEGER NOT NULL DEFAULT 1 CHECK(continuous IN (0,1));
+ALTER TABLE outreach_queue ADD COLUMN held INTEGER NOT NULL DEFAULT 0 CHECK(held IN (0,1));
+
+UPDATE brands SET priority=1, active=1, ranges=CASE WHEN ranges='' THEN 'C E Ferulic, H.A. Intensifier, Triple Lipid Restore' ELSE ranges END WHERE name='SkinCeuticals';
+INSERT OR IGNORE INTO brands(id,name,priority,ranges) VALUES
+ ('la-mer','La Mer',1,'Crème de la Mer, The Treatment Lotion, The Concentrate'),
+ ('la-prairie','La Prairie',1,'Skin Caviar, Platinum Rare'),
+ ('sisley-paris','Sisley Paris',1,'Sisleÿa, Black Rose'),
+ ('augustinus-bader','Augustinus Bader',1,'The Cream, The Rich Cream'),
+ ('valmont','Valmont',2,'Prime Renewing Pack'),
+ ('barbara-sturm','Dr. Barbara Sturm',2,'Hyaluronic Serum'),
+ ('111skin','111SKIN',2,'Rose Gold'),
+ ('omorovicza','Omorovicza',2,'Queen of Hungary Mist'),
+ ('chantecaille','Chantecaille',2,'Future Skin'),
+ ('cle-de-peau','Clé de Peau Beauté',2,'La Crème'),
+ ('byredo','Byredo',2,'Blanche, Bal d’Afrique'),
+ ('diptyque','Diptyque',2,'Philosykos, Eau Rose'),
+ ('mfk','Maison Francis Kurkdjian',2,'Baccarat Rouge 540'),
+ ('frederic-malle','Éditions de Parfums Frédéric Malle',2,'Portrait of a Lady'),
+ ('sulwhasoo','Sulwhasoo',1,'First Care Activating Serum, Concentrated Ginseng'),
+ ('beauty-of-joseon','Beauty of Joseon',1,'Relief Sun, Dynasty Cream, Glow Serum'),
+ ('skin1004','SKIN1004',1,'Madagascar Centella, Hyalu-Cica'),
+ ('medicube','medicube',1,'Collagen Jelly Cream, Zero Pore Pad'),
+ ('anua','Anua',1,'Heartleaf, Peach'),
+ ('cosrx','COSRX',1,'Advanced Snail, The 6 Peptide'),
+ ('laneige','LANEIGE',1,'Lip Sleeping Mask, Water Bank'),
+ ('torriden','Torriden',2,'DIVE-IN'),
+ ('round-lab','ROUND LAB',2,'Birch Juice, 1025 Dokdo'),
+ ('mixsoon','mixsoon',2,'Bean Essence'),
+ ('dr-jart','Dr.Jart+',2,'Cicapair, Ceramidin'),
+ ('innisfree','innisfree',2,'Green Tea'),
+ ('tirtir','TIRTIR',2,'Mask Fit Red Cushion'),
+ ('haruharu','haruharu wonder',2,'Black Rice'),
+ ('isntree','Isntree',2,'Hyaluronic Acid'),
+ ('biodance','BIODANCE',2,'Bio-Collagen Real Deep Mask'),
+ ('eqqualberry','EQQUALBERRY',2,'Swimming Pool'),
+ ('aestura','AESTURA',2,'Atobarrier 365');
