@@ -69,6 +69,7 @@ function alert(event){
   const route=event.route;
   if(route==='/messagerie?vue=inbox')return 'Nouvelle réponse fournisseur';
   if(route==='/messagerie?vue=sent')return 'E-mail fournisseur envoyé';
+  if(route==='/messagerie?vue=incidents'&&event.title==='Envoi programmé à vérifier')return event.title;
   if(event.title.startsWith('À valider'))return 'Un brouillon attend votre validation';
   if(event.title.startsWith('E-mail introuvable'))return 'Adresse introuvable · fiche à compléter';
   if(route.includes('section=gmail'))return 'Vérifiez la connexion Gmail';

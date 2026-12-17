@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import app from '../worker/index.js';
@@ -13,8 +13,9 @@ const secret='local-test-key-'.repeat(4);
 const BASE='http://localhost:3000';
 function environment() {
   const sqlite=new DatabaseSync(':memory:');
-  for(const file of ['0001_initial.sql','0002_delivery.sql','0003_discovery.sql','0004_sessions.sql','0005_notifications.sql','0006_files.sql','0007_tracking.sql','0008_workflow.sql','0009_push.sql','0010_operations.sql','0011_opportunity_score.sql']) {
-    sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  const migrations=new URL('../migrations/',import.meta.url);
+  for(const file of readdirSync(migrations).filter(file=>file.endsWith('.sql')).sort()) {
+    sqlite.exec(readFileSync(new URL(file,migrations),'utf8'));
   }
   const db={
     prepare(sql) {
@@ -178,6 +179,7 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   await post('/gmail/sync');
   assert.equal((await get('/messages')).data.incoming[0].body,'Bonjour Prénom');
   assert.equal((await get('/messages?box=unread')).data.list[0].body,'Bonjour Prénom');
+  assert.equal((await get('/messages?box=inbox&q=Pr%C3%A9nom')).data.list.length,1);
   await post('/messages/review',{id:'incoming',reviewed:true});
   assert.equal((await get('/dashboard')).data.counts.unread,0);
   assert.equal((await get('/messages?box=unread')).data.list.length,0);
@@ -187,6 +189,14 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   assert.equal((await get('/messages?box=unread')).data.list.length,1);
   const {draft}=(await post('/messages/draft',{supplier_id:id,reply:true,thread:'fil'})).data;
   assert.equal(draft.parent_id,parent);
+  const resumed=(await post('/messages/draft',{supplier_id:id,reply:true,thread:'fil'})).data.draft;
+  assert.equal(resumed.id,draft.id);
+  const autosave=body=>request(env,'/messages/draft','PATCH',{
+    id:draft.id,version:resumed.updated_at,action:'autosave',subject:resumed.subject,body,
+  },cookie);
+  assert.equal((await autosave('Réponse en cours')).status,200);
+  assert.equal((await autosave('Version obsolète')).status,409);
+  assert.equal((await row(env,'SELECT body FROM outreach_queue WHERE id=?',draft.id)).body,'Réponse en cours');
   await gmailCycle(env);
   assert.equal(sent.length,0);
   assert.equal((await request(env,'/messages/draft','PATCH',{id:draft.id,body:'Merci !',action:'approve'},cookie)).status,200);
@@ -197,6 +207,9 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   const body=Buffer.from(raw.split('\r\n\r\n')[1],'base64').toString();
   assert.match(body,/Merci ![\s\S]*Équipe de test$/);
   assert.equal(body.split('Équipe de test').length,2);
+  const history=await get('/messages/conversation?thread=fil');
+  assert.equal(history.data.messages.filter(message=>message.direction==='out').length,2);
+  assert.equal(history.data.messages.filter(message=>message.direction==='in').length,1);
   const {events}=(await get('/notifications')).data;
   assert.equal(events.filter(e=>e.route.endsWith('inbox')).length,1);
   assert.match(events[0].title,/envoyé/);
@@ -245,6 +258,76 @@ test('Gestion télécharge et importe les pièces du fil CRM, sans accès aux au
   assert.equal(catalogue.quotations[0].supplier_id,supplier);
   mail.threadId='autre';
   assert.equal((await load(doc)).status,409);
+});
+
+test('Gmail synchronise la lecture dans les deux sens uniquement sur les messages CRM',async t=>{
+  const env={...environment(),GMAIL_CLIENT_ID:'test-client',GMAIL_CLIENT_SECRET:'fixture'},cookie=await login(env);
+  const {data:{id}}=await request(env,'/suppliers','POST',sample,cookie);
+  await run(env,'INSERT INTO email_threads(gmail_id,supplier_id,updated_at,history_id) VALUES (?,?,?,?)','crm-thread',id,now(),'historic');
+  const scope='https://www.googleapis.com/auth/gmail.modify';
+  let history='first',unread=true,refuse=false,changes=0,folder='INBOX',starred=false,fullReads=0;
+  const message=()=>({id:'msg-crm',threadId:'crm-thread',labelIds:[folder,unread?'UNREAD':null,starred?'STARRED':null].filter(Boolean),internalDate:String(Date.now()),
+    payload:{mimeType:'text/plain',headers:[{name:'From',value:sample.email}],body:{data:btoa('Bonjour')}}});
+  t.mock.method(globalThis,'fetch',async (target,init)=>{
+    if(target==='https://oauth2.googleapis.com/token')return Response.json(init.body.get('grant_type')==='authorization_code'?
+      {access_token:'access',refresh_token:'refresh',scope}:{access_token:'access'});
+    if(target.endsWith('/profile'))return Response.json({emailAddress:'mailbox@example.com'});
+    if(target.endsWith('/messages/msg-crm/modify')){
+      if(refuse)return new Response(null,{status:403});
+      const body=JSON.parse(init.body);
+      if(body.addLabelIds?.includes('UNREAD'))unread=true;
+      if(body.removeLabelIds?.includes('UNREAD'))unread=false;
+      if(body.removeLabelIds?.includes('INBOX'))folder=null;
+      if(body.addLabelIds?.includes('STARRED'))starred=true;
+      changes++;
+      return Response.json(message());
+    }
+    if(target.endsWith('/messages/msg-crm/trash')){folder='TRASH';return Response.json(message());}
+    if(target.endsWith('/messages/msg-crm/untrash')){folder='INBOX';return Response.json(message());}
+    assert.match(target,/\/threads\/crm-thread\?/);
+    if(target.includes('format=full'))fullReads++;
+    return Response.json({historyId:history,messages:[message(),{id:'outgoing',labelIds:['SENT']}]});
+  });
+  const post=(path,body={})=>request(env,path,'POST',body,cookie);
+  const get=path=>request(env,path,'GET',undefined,cookie);
+  const consent=new URL((await post('/gmail/connect')).data.url);
+  assert.equal(consent.searchParams.get('scope'),scope);
+  const callback=await app.fetch(new Request(BASE+'/api/gmail/callback?'+new URLSearchParams({state:consent.searchParams.get('state'),code:'fixture'}),
+    {headers:{Cookie:cookie}}),env);
+  assert.equal(callback.headers.get('Location'),'/parametres?gmail=connected');
+  assert.equal((await row(env,'SELECT history_id FROM email_threads')).history_id,null);
+  assert.equal((await post('/gmail/sync')).data.connected,true);
+  assert.equal((await get('/messages?box=unread')).data.counts.unread,1);
+  assert.equal((await post('/messages/review',{id:'msg-crm',reviewed:true})).data.synchronized,true);
+  assert.equal(changes,1);
+  assert.equal(unread,false);
+  assert.equal((await get('/messages?box=unread')).data.counts.unread,0);
+  unread=true;history='changed-in-gmail';
+  await post('/gmail/sync');
+  assert.equal((await get('/dashboard')).data.counts.unread,1);
+  assert.equal(fullReads,1);
+  refuse=true;
+  assert.equal((await post('/messages/review',{id:'msg-crm',reviewed:true})).status,502);
+  assert.equal((await get('/dashboard')).data.counts.unread,1);
+  assert.equal((await post('/messages/review',{id:'personal-message',reviewed:true})).status,404);
+  assert.equal(changes,1);
+  refuse=false;
+  const organize=action=>post('/messages/organize',{ids:['msg-crm','unknown-id','msg-crm'],action});
+  const archived=await organize('archive');
+  assert.deepEqual(archived.data,{updated:['msg-crm'],failed:['unknown-id'],synchronized:true});
+  assert.equal((await get('/messages?box=inbox')).data.counts.unread,0);
+  assert.equal((await get('/messages?box=archive')).data.list[0].gmail_id,'msg-crm');
+  await organize('star');
+  assert.equal((await get('/messages?box=starred')).data.list[0].gmail_id,'msg-crm');
+  await organize('trash');
+  assert.equal((await get('/messages?box=trash')).data.list[0].gmail_id,'msg-crm');
+  assert.equal((await get('/messages?box=starred')).data.list.length,0);
+  await organize('restore');
+  assert.equal((await get('/messages?box=unread')).data.list[0].gmail_id,'msg-crm');
+  const status=(await get('/gmail/status')).data;
+  assert.equal(status.modify,true);
+  assert.equal(status.synchronized,1);
+  assert.ok(status.last_success);
 });
 
 test('Les cycles alternent les activités et adaptent la page aux résultats et aux favoris',async t=>{
@@ -506,6 +589,50 @@ test('L’envoi immédiat hors créneau n’autorise un risque commercial que su
   assert.equal((await row(env,'SELECT gmail_id FROM outreach_queue WHERE id=?',draft.id)).gmail_id,'sent');
   assert.equal((await row(env,'SELECT risk FROM suppliers WHERE id=?',id)).risk,60);
   assert.equal((await row(env,"SELECT count(*) n FROM audit_logs WHERE action='outreach.exceptional-contact'")).n,1);
+});
+
+test('Un envoi programmé peut être modifié et annulé, puis part une fois après son échéance et la reprise',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,7,23)});
+  const env=environment(),admin=await login(env),manager=await login(env,'manager');
+  const {data:{id}}=await request(env,'/suppliers','POST',sample,admin);
+  const draft=(await request(env,'/messages/draft','POST',{supplier_id:id},admin)).data;
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='manual',sending_paused=1",now());
+  let sends=0;
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target==='https://oauth2.googleapis.com/token')return Response.json({access_token:'fixture'});
+    if(target.endsWith('/messages/send')){sends++;return Response.json({id:'scheduled-message',threadId:'crm-thread'});}
+    assert.match(target,/\/threads\/crm-thread\?/);
+    return Response.json({messages:[]});
+  });
+  const at=new Date(Date.now()+15*60000).toISOString();
+  const change=async (action,cookie=admin,extra={})=>{
+    const item=await row(env,'SELECT updated_at FROM outreach_queue WHERE id=?',draft.id);
+    return request(env,'/messages/draft','PATCH',{id:draft.id,version:item.updated_at,action,authorized:true,scheduled_at:at,...extra},cookie);
+  };
+  assert.equal((await change('schedule',manager)).status,403);
+  assert.equal((await change('schedule',admin,{scheduled_at:now()})).status,400);
+  assert.equal((await change('schedule')).status,200);
+  const later=new Date(Date.now()+30*60000).toISOString();
+  assert.equal((await change('schedule',admin,{scheduled_at:later})).status,200);
+  const scheduled=await request(env,'/messages?box=scheduled','GET',undefined,admin);
+  assert.equal(scheduled.data.list[0].scheduled_at,later);
+  assert.equal((await change('unschedule')).status,200);
+  const saved=await row(env,'SELECT status,held FROM outreach_queue WHERE id=?',draft.id);
+  assert.deepEqual({...saved},{status:'draft',held:1});
+  assert.equal((await change('schedule')).status,200);
+  await gmailCycle(env);
+  assert.equal(sends,0);
+  await request(env,'/settings','POST',{action:'pause-all'},admin);
+  t.mock.timers.tick(20*60000);
+  await gmailCycle(env);
+  assert.equal(sends,0);
+  await request(env,'/settings','POST',{action:'resume-automation'},admin);
+  await Promise.all([gmailCycle(env),gmailCycle(env)]);
+  assert.equal(sends,1);
+  const sent=await request(env,'/messages?box=sent','GET',undefined,admin);
+  assert.equal(sent.data.list[0].dispatch_mode,'scheduled');
+  assert.equal(sent.data.counts.sent_scheduled,1);
 });
 
 test('Passage à contacter sans preuve, puis fiche vérifiée en horaire ouvré',async t=>{

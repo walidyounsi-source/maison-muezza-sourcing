@@ -1,8 +1,8 @@
 import {deliver,device} from './push.js';
-import {mailbox,delivery} from './mailbox.js';
+import {conversation,mailbox,delivery} from './mailbox.js';
 import {AppError,audit,q,readBody,row,rows,run} from './db.js';
 import {BLOCKED_STATUS,CHECKS,draft,email,list,MARKET,makeQueries,now,text,url,uuid} from './domain.js';
-import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailConfigured,gmailCycle,queue,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
+import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailConfigured,gmailCycle,gmailStatus,organizeMessages,queue,reviewMessage,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
 import {overview,reports,nextSearch} from './overview.js';
 import {systemInformation} from './system.js';
 import {due,EXTRA_CRON,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
@@ -313,7 +313,9 @@ async function api(env,request,path,params,actor,ctx) {
   if(path==='/push'&&post)return device(env,b.action,b.subscription);
   if(path==='/notifications'&&get) return {events:await rows(env,'SELECT * FROM notifications ORDER BY id DESC LIMIT 50')};
   if(path==='/gmail/sync'&&post) return gmailCycle(env,{manual:true});
+  if(path==='/gmail/status'&&get) return gmailStatus(env);
   if(path==='/messages'&&get&&params.has('box')) return mailbox(env,params);
+  if(path==='/messages/conversation'&&get) return conversation(env,params);
   if(path==='/messages'&&get) return {
     delivery:await row(env,`SELECT mode,sending_paused,automation_paused,gmail_test_at,send_fault,
       EXISTS(SELECT 1 FROM gmail_connection) AS connected FROM settings WHERE id=1`),
@@ -340,6 +342,17 @@ async function api(env,request,path,params,actor,ctx) {
         'Hi,\n\nThank you for getting back to us. Could you share your wholesale terms and confirm availability?\n\n'+settings.signature};
     }
     const id=await queue(env,{supplier,kind:initial?'initial':'reply',parent,content});
+    if(!id&&b.reply){
+      const existing=await row(env,`SELECT * FROM outreach_queue WHERE parent_id=? AND kind='reply' AND status IN ('draft','approved')
+        ORDER BY updated_at DESC,id LIMIT 1`,parent.id);
+      if(existing){
+        const version=new Date(Math.max(Date.now(),Date.parse(existing.updated_at)+1)).toISOString();
+        const held=await run(env,`UPDATE outreach_queue SET held=1,status='draft',approval_at=NULL,updated_at=?
+          WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,version,existing.id,existing.updated_at);
+        if(held.meta.changes)return {id:existing.id,draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',existing.id)};
+      }
+      throw new AppError(409,'Une réponse est déjà prise en charge. Actualisez la messagerie.');
+    }
     if(!id) throw new AppError(409,'Une prise de contact existe déjà pour ce fournisseur');
     if(initial&&supplier.status!=='À vérifier') await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=?",supplier.id);
     await audit(env,actor.role,'outreach.draft',id);
@@ -358,20 +371,39 @@ async function api(env,request,path,params,actor,ctx) {
       await run(env,"UPDATE outreach_queue SET status='cancelled',error='Clôturé sans nouvel envoi après vérification',updated_at=? WHERE id=? AND status IN ('uncertain','sending')",now(),id);
     } else {
       if(!['draft','approved'].includes(item.status)) throw new AppError(409,'Ce message ne peut plus être modifié');
-      if(!['hold','save','approve','cancel','send-now'].includes(b.action))throw new AppError(400,'Action inconnue');
+      if(!['hold','save','autosave','approve','cancel','send-now','schedule','unschedule'].includes(b.action))throw new AppError(400,'Action inconnue');
       if(!item.supplier_id)throw new AppError(409,'Message interne');
-      if(b.action==='send-now'){
+      if(['send-now','schedule','unschedule'].includes(b.action)){
         admin(actor);
-        if(b.authorized!==true||!b.version)throw new AppError(400,'Confirmez l’envoi de cette version du message');
+        if(b.authorized!==true||!b.version)throw new AppError(400,'Confirmez l’action sur cette version du message');
       }
       if(b.version&&b.version!==item.updated_at)throw new AppError(409,'Ce brouillon a changé. Actualisez la messagerie.');
+      const version=new Date(Math.max(Date.now(),Date.parse(item.updated_at)+1)).toISOString();
+      if(b.action==='autosave'){
+        if(!b.version||typeof b.subject!=='string'||typeof b.body!=='string')throw new AppError(400,'Version et contenu du brouillon requis');
+        const saved=await run(env,`UPDATE outreach_queue SET subject=?,body=?,updated_at=?
+          WHERE id=? AND updated_at=? AND status='draft' AND held=1`,text(b.subject,150),b.body.slice(0,8000),version,id,item.updated_at);
+        if(!saved.meta.changes)throw new AppError(409,'Mettez l’envoi en pause avant de modifier cette version');
+        return {version};
+      }
       if(b.action==='hold'){
         const updated=await run(env,`UPDATE outreach_queue SET held=1,status='draft',approval_at=NULL,updated_at=?
-          WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,now(),id,item.updated_at);
+          WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,version,id,item.updated_at);
         if(!updated.meta.changes)throw new AppError(409,'Message déjà pris en charge');
         return {draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id)};
       }
-      const status=b.action==='approve'?'approved':b.action==='cancel'?'cancelled':'draft';
+      const scheduling=b.action==='schedule';
+      if(b.action==='unschedule'&&item.dispatch_mode!=='scheduled')throw new AppError(409,'Ce message n’est pas programmé');
+      let scheduledAt=item.dispatch_mode==='scheduled'?now():item.scheduled_at;
+      if(scheduling){
+        const scheduled=typeof b.scheduled_at==='string'?new Date(b.scheduled_at):null;
+        if(!scheduled||!Number.isFinite(+scheduled)||+scheduled<=Date.now()||scheduled.toISOString()!==b.scheduled_at)
+          throw new AppError(400,'Choisissez une date et une heure futures avec un fuseau horaire');
+        const supplier=await findSupplier(env,item.supplier_id);
+        if(supplier.risk>=60)throw new AppError(409,'Un risque élevé exige une confirmation pour un envoi manuel immédiat');
+        scheduledAt=scheduled.toISOString();
+      }
+      const status=scheduling||b.action==='approve'?'approved':b.action==='cancel'?'cancelled':'draft';
       const subject=text(b.subject,150)||item.subject,body=text(b.body,8000)||item.body;
       const fr=(await row(env,'SELECT country FROM suppliers WHERE id=?',item.supplier_id))?.country==='FR';
       const optOut=fr?'Pour ne plus être contacté, répondez « stop ».':
@@ -380,8 +412,9 @@ async function api(env,request,path,params,actor,ctx) {
       const {signature}=await row(env,'SELECT signature FROM settings WHERE id=1');
       const signed=signedBody(updatedBody,signature);
       if(b.action==='send-now')return sendNow(env,{...item,subject,body:signed},{actor:actor.role,exceptional:b.exceptional,supplierVersion:b.supplier_version});
-      const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,held=?,updated_at=?,approval_at=?
-        WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signed,status,Number(status==='draft'),now(),status==='approved'?now():null,id,item.updated_at);
+      const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,held=?,updated_at=?,approval_at=?,scheduled_at=?,dispatch_mode=?
+        WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signed,status,Number(status==='draft'),version,
+        status==='approved'?now():null,scheduledAt,scheduling?'scheduled':null,id,item.updated_at);
       if(!update.meta.changes) throw new AppError(409,'Le statut du message a changé');
     }
     await audit(env,actor.role,'outreach.'+text(b.action,50),id);
@@ -389,10 +422,9 @@ async function api(env,request,path,params,actor,ctx) {
   }
   if(path==='/messages/review'&&post){
     if(b.reviewed!==undefined&&typeof b.reviewed!=='boolean') throw new AppError(400,'État de lecture invalide');
-    const updated=await run(env,'UPDATE email_messages SET reviewed=? WHERE gmail_id=?',Number(b.reviewed!==false),validId(b.id));
-    if(!updated.meta.changes) throw new AppError(404,'Message introuvable');
-    return {ok:true};
+    return reviewMessage(env,validId(b.id),b.reviewed!==false);
   }
+  if(path==='/messages/organize'&&post)return organizeMessages(env,b.ids,b.action);
 
   if(path==='/catalogues'&&get) return {documents:await rows(env,'SELECT d.*,f.size FROM documents d LEFT JOIN gmail_files f ON d.id=f.document_id ORDER BY created_at DESC LIMIT 100'),
     quotations:await rows(env,`SELECT q.*,d.supplier_id,d.name AS document,s.name AS supplier FROM quotations q

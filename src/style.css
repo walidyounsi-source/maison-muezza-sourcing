@@ -184,6 +184,7 @@ button.activity:hover{background:#faf6ef}
 }
 .draft-preview{margin:0;padding:16px;background:#faf8f4;border-radius:10px;overflow-wrap:anywhere}
 .modal textarea[name="body"]{min-height:220px;line-height:1.55}
+.thread-history{max-height:35vh;overflow-y:auto}
 .hero.daily{min-height:180px}
 .daily h2{font-size:clamp(32px,3.3vw,46px)}
 .daily .hero-link{font-size:13px}
