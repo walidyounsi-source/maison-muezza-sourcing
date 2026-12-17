@@ -2,7 +2,7 @@ import {deliver,device} from './push.js';
 import {mailbox,delivery} from './mailbox.js';
 import {AppError,audit,q,readBody,row,rows,run} from './db.js';
 import {BLOCKED_STATUS,CHECKS,draft,email,list,MARKET,makeQueries,now,text,url,uuid} from './domain.js';
-import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailConfigured,gmailCycle,queue,signedBody,startOAuth,suppress,testMail} from './gmail.js';
+import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailConfigured,gmailCycle,queue,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
 import {overview,reports,nextSearch} from './overview.js';
 import {systemInformation} from './system.js';
 import {due,EXTRA_CRON,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
@@ -39,8 +39,8 @@ async function updateSettings(env,b,actor) {
   if(b.action==='pause') {
     await run(env,'UPDATE settings SET sending_paused=1 WHERE id=1');
   } else if(b.action==='pause-all') {
-    await run(env,'UPDATE settings SET sending_paused=1,automation_paused=1 WHERE id=1');
-  } else if(b.action==='resume-search') {
+    await run(env,'UPDATE settings SET automation_paused=1 WHERE id=1');
+  } else if(b.action==='resume-automation'||b.action==='resume-search') {
     await run(env,'UPDATE settings SET automation_paused=0 WHERE id=1');
   } else if(b.action==='clear-fault') {
     admin(actor);
@@ -341,7 +341,7 @@ async function api(env,request,path,params,actor,ctx) {
     }
     const id=await queue(env,{supplier,kind:initial?'initial':'reply',parent,content});
     if(!id) throw new AppError(409,'Une prise de contact existe déjà pour ce fournisseur');
-    if(initial) await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=?",supplier.id);
+    if(initial&&supplier.status!=='À vérifier') await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=?",supplier.id);
     await audit(env,actor.role,'outreach.draft',id);
     if(b.reply) return {id,draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id)};
     return {id};
@@ -358,8 +358,12 @@ async function api(env,request,path,params,actor,ctx) {
       await run(env,"UPDATE outreach_queue SET status='cancelled',error='Clôturé sans nouvel envoi après vérification',updated_at=? WHERE id=? AND status IN ('uncertain','sending')",now(),id);
     } else {
       if(!['draft','approved'].includes(item.status)) throw new AppError(409,'Ce message ne peut plus être modifié');
-      if(!['hold','save','approve','cancel'].includes(b.action))throw new AppError(400,'Action inconnue');
+      if(!['hold','save','approve','cancel','send-now'].includes(b.action))throw new AppError(400,'Action inconnue');
       if(!item.supplier_id)throw new AppError(409,'Message interne');
+      if(b.action==='send-now'){
+        admin(actor);
+        if(b.authorized!==true||!b.version)throw new AppError(400,'Confirmez l’envoi de cette version du message');
+      }
       if(b.version&&b.version!==item.updated_at)throw new AppError(409,'Ce brouillon a changé. Actualisez la messagerie.');
       if(b.action==='hold'){
         const updated=await run(env,`UPDATE outreach_queue SET held=1,status='draft',approval_at=NULL,updated_at=?
@@ -374,15 +378,19 @@ async function api(env,request,path,params,actor,ctx) {
         'If you’d prefer not to hear from us again, just reply “stop”.';
       const updatedBody=/\bstop\b/i.test(body)?body:body+'\n\n'+optOut;
       const {signature}=await row(env,'SELECT signature FROM settings WHERE id=1');
+      const signed=signedBody(updatedBody,signature);
+      if(b.action==='send-now')return sendNow(env,{...item,subject,body:signed},{actor:actor.role,exceptional:b.exceptional,supplierVersion:b.supplier_version});
       const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,held=?,updated_at=?,approval_at=?
-        WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signedBody(updatedBody,signature),status,Number(status==='draft'),now(),status==='approved'?now():null,id,item.updated_at);
+        WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signed,status,Number(status==='draft'),now(),status==='approved'?now():null,id,item.updated_at);
       if(!update.meta.changes) throw new AppError(409,'Le statut du message a changé');
     }
     await audit(env,actor.role,'outreach.'+text(b.action,50),id);
     return {ok:true};
   }
   if(path==='/messages/review'&&post){
-    await run(env,'UPDATE email_messages SET reviewed=1 WHERE gmail_id=?',validId(b.id));
+    if(b.reviewed!==undefined&&typeof b.reviewed!=='boolean') throw new AppError(400,'État de lecture invalide');
+    const updated=await run(env,'UPDATE email_messages SET reviewed=? WHERE gmail_id=?',Number(b.reviewed!==false),validId(b.id));
+    if(!updated.meta.changes) throw new AppError(404,'Message introuvable');
     return {ok:true};
   }
 
@@ -542,13 +550,12 @@ export default {
   async scheduled(event,env){
     const date=new Date(event.scheduledTime), settings=await row(env,'SELECT * FROM settings WHERE id=1');
     if(event.cron==='*/5 * * * *')return deliver(env);
-    if(settings.automation_paused) return;
     const extraSource=event.cron===EXTRA_CRON&&env.ENABLE_EXTRA_SOURCE_SLOTS==='1'&&due(date,settings.source_minutes,5);
     const extraGmail=event.cron===EXTRA_CRON&&env.ENABLE_EXTRA_GMAIL_SLOTS==='1'&&due(date,settings.gmail_minutes,10);
-    if((event.cron===SOURCE_CRON&&due(date,settings.source_minutes))||extraSource) {
+    if(!settings.automation_paused&&((event.cron===SOURCE_CRON&&due(date,settings.source_minutes))||extraSource)) {
       const roundStart=new Date(date.getTime()-(extraSource?300000:0)).toISOString();
       await search(env,{slot:'sourcing:'+date.toISOString().slice(0,16),roundStart});
-    } else if(event.cron==='30 18 * * *') {
+    } else if(!settings.automation_paused&&event.cron==='30 18 * * *') {
       await reports(env,date,{scheduled:true});
       await env.DB.batch([
         q(env,"DELETE FROM notifications WHERE created_at<?",new Date(date.getTime()-30*86400000).toISOString()),

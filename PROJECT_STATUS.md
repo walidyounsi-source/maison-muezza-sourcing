@@ -1,5 +1,13 @@
 # Maison Muezza Sourcing — intégration de la version récupérée
 
+## Branche active et corrections V2
+
+- `feat/sourcing-v2-p0` part du commit `88f6a42` de `main`. La PR #1 est fusionnée depuis `b5a454f`. Le frontend React/Vite/TypeScript utilise un Worker Cloudflare et D1. Les sources et les migrations 0001 à 0011 sont présentes.
+- P0 local. La pause générale conserve les réglages et la file, bloque les nouveaux départs automatiques et laisse la réception Gmail active. Une requête Gmail déjà transmise ne peut plus être rappelée. L’envoi immédiat exige le rôle Admin, un Gmail testé et les contrôles d’adresse, de conformité et de quotas. Un risque commercial élevé peut faire l’objet d’une confirmation par message, journalisée. Le scénario d’un grossiste britannique est couvert par fixture, la fiche réelle LW Wholesale reste à vérifier.
+- Les compteurs de lecture sont communs au tableau de bord et à la messagerie. Les nouveaux modèles FR/EN présentent le positionnement de Maison Muezza, et les brouillons contenant l’ancien texte exact sont mis en attente pour révision avant envoi. Le push utilise `aes128gcm`, conserve les clés VAPID existantes et indique les erreurs de l’abonnement et du service push.
+- 31 tests locaux avec Gmail et Web Push simulés, ESLint, TypeScript, build Vite, compilation Wrangler à blanc et onze migrations D1 locales. Pause, reprise et boîte des non-lus contrôlées dans Chromium en desktop et sur viewport iPhone. Service worker du build actif dans Chromium. Livraison sur iPhone et Gmail de production à valider.
+- Prochaine action de développement. Synchroniser les états de lecture Gmail avec les seuls fils CRM et exposer les diagnostics d’autorisation avant d’étendre la boîte de réception. La publication Cloudflare reste une opération séparée soumise à autorisation sur le SHA exact. [Déploiement et retour arrière](docs/REPRISE_PRODUCTION.md)
+
 ## Références
 
 - Déploiement source du 15 décembre 2026 à 23 h 18, heure de Paris. L’archive anonymisée `muezza.zip` porte la référence `28ba6db16beb9167c006deb6f5c4ca3da21ac3b6`. Le ZIP contient les fichiers et les neuf migrations, sans objets Git, secrets, export D1 ni données personnelles.

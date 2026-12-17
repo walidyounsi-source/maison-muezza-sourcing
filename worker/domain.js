@@ -153,17 +153,17 @@ export function draft(supplier, signature, kind='initial') {
   };
   const nuxe = list(supplier.brands).some(b=>normalize(b)==='nuxe');
   let question = commercial[supplier.category] ?? (fr ?
-    'Travaillez-vous avec des revendeurs ? Pourriez-vous partager votre catalogue et vos conditions professionnelles ?' :
-    'Do you work with resellers? Could you share your trade catalogue and wholesale terms, including delivery to France?');
+    'Pourriez-vous partager votre catalogue professionnel, vos conditions commerciales et vos éventuelles offres de lots ou de surstocks ?' :
+    'Could you share your trade catalogue, wholesale terms and any stock lots or surplus offers available?');
   if (kind==='recommendation') question = fr ?
     'Connaissez-vous un distributeur professionnel que nous pourrions contacter pour ce type de produits ?' :
     'Is there a wholesale distributor you would recommend for this type of product?';
   if (kind==='follow7'||kind==='follow21') question = fr ?
-    'Je me permets de revenir vers vous au sujet de notre demande de renseignements professionnels. Seriez-vous disponible pour en discuter ?' :
-    'I’m following up on our wholesale enquiry. Would you be open to discussing your range and trade terms?';
+    'Je me permets de revenir vers vous au sujet de notre demande. Auriez-vous un catalogue professionnel ou des lots disponibles à nous présenter ?' :
+    'I’m following up on our wholesale enquiry. Do you have a trade catalogue or any stock lots available?';
   const intro = fr ?
-    'Je vous contacte pour Maison Muezza, une petite structure française spécialisée dans la revente de cosmétiques via la vente en live.' :
-    'I’m reaching out for Maison Muezza, a small French business reselling beauty products through live shopping.';
+    'Je vous contacte pour Maison Muezza, une activité indépendante spécialisée dans la revente de cosmétiques, de soins et de parfumerie, avec une volonté de développement à l’international.' :
+    'I’m writing on behalf of Maison Muezza, an independent cosmetics, skincare and fragrance reseller looking to develop international partnerships.';
   const interest = names ? (fr ? 'Nous nous intéressons notamment à '+names+'.' : 'We’re particularly interested in '+names+'.') : '';
   return {subject:fr ? (nuxe?'Renseignements professionnels — Nuxe':'Demande de renseignements professionnels') :
     (nuxe?'Nuxe wholesale enquiry':'Wholesale cosmetics enquiry'),

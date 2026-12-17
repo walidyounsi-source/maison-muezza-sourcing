@@ -46,10 +46,14 @@ export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boole
   return <>
     <PageHead title="Sourcing" subtitle="Suivez les cycles, explorez de nouvelles sources et qualifiez les pistes." actions={<>
       <button className="btn" onClick={()=>navigate('/parametres')}>Instructions</button>
+      {!isDemo&&<button className="btn" disabled={a.busy} onClick={()=>void a.act(async()=>{
+        await api('/settings','POST',{action:data.paused?'resume-automation':'pause-all'});r.refresh();
+      })}>{data.paused?<Play size={16}/>:<Pause size={16}/>} {data.paused?'Reprendre les automatisations':'Suspendre les automatisations'}</button>}
     </>}/>
     <Feedback error={r.error||a.error} notice={a.notice}/>
     {!isDemo&&<div className="notice" role="status">
-      <strong>{data.paused?'Recherche suspendue':data.running?'Recherche en cours…':'Recherche automatique active'}</strong>
+      <strong>{data.paused?'Recherches et envois automatiques suspendus':data.running?'Recherche en cours…':'Recherche automatique active'}</strong>
+      {data.paused&&<> · La réception Gmail continue.</>}
       {data.next&&<> · Prochain passage le {formatDate(data.next,true)} (Paris)</>}
       {data.runs[0]?.finished_at&&<div>Dernier passage · {data.runs[0].detail} · {data.runs[0].found} nouvelle(s) fiche(s)</div>}
     </div>}
@@ -61,7 +65,7 @@ export function Sourcing({isDemo,isAdmin,navigate}:{isDemo:boolean;isAdmin:boole
           <LinkOut href={s.url}>{s.url}</LinkOut><small>{s.permission}</small><small>Dernier résultat · {s.last_error||(s.last_at?'Collecte terminée':'En attente')} · {formatDate(s.last_at,true)}</small>
           {s.active&&s.available_at&&new Date(s.available_at)>new Date()&&<small>Reprise possible · {formatDate(s.available_at,true)}</small>}</span>
           <button className="btn" onClick={()=>void a.act(async()=>{await api('/sourcing/source','PATCH',{id:s.id,active:!s.active});r.refresh();})} disabled={!isAdmin||a.busy}>
-            {s.active?<Pause size={15}/>:<Play size={15}/>} {s.active?'Suspendre':'Activer'}</button>
+            {s.active?<Pause size={15}/>:<Play size={15}/>} {s.active?'Suspendre cette source':'Activer cette source'}</button>
         </div>)}</div>:<Empty icon={<Globe2 size={22}/>}>{data.registry?'L’Annuaire des Entreprises apparaît après le premier cycle.':'Aucune source automatique autorisée. Activez le registre français ou ajoutez un domaine autorisé.'}</Empty>}
     </Section>}
     {tab==='Sources'&&!isDemo&&<Evidence key={data.runs[0]?.id} navigate={navigate}/>}

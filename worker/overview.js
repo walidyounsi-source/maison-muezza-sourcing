@@ -45,7 +45,7 @@ export async function overview(env) {
   const settings=await row(env,'SELECT * FROM settings WHERE id=1');
   return {
     settings,counts:await mailCounts(env),metrics:await metrics(env),next:nextSearch(settings,new Date(),env),capacity:scheduledCapacity(settings,env),
-    nextGmail:settings.automation_paused?null:nextScheduledSlot(new Date(),settings.gmail_minutes,1,10,env.ENABLE_EXTRA_GMAIL_SLOTS==='1'),
+    nextGmail:nextScheduledSlot(new Date(),settings.gmail_minutes,1,10,env.ENABLE_EXTRA_GMAIL_SLOTS==='1'),
     quota:await quotas(env,settings),
     runs:await rows(env,"SELECT * FROM agent_runs WHERE kind IN ('Manuel','Planifié') ORDER BY started_at DESC LIMIT 8"),
     lastSuccess:await row(env,"SELECT finished_at FROM agent_runs WHERE state='Terminé' AND kind IN ('Manuel','Planifié') ORDER BY finished_at DESC LIMIT 1"),

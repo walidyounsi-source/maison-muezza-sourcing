@@ -1,4 +1,4 @@
-import {buildPushHTTPRequest} from '@pushforge/builder';
+import {buildPushPayload} from '@block65/webcrypto-web-push';
 import {AppError,lease,reserve,row,rows,run} from './db.js';
 import {email,now} from './domain.js';
 import {b64,open,seal,sha64,unb64} from './security.js';
@@ -25,11 +25,13 @@ function valid(sub){
 
 async function send(env,subscription,payload){
   const key=await identity(env);
-  const {endpoint,headers,body}=await buildPushHTTPRequest({
-    privateJWK:await open(env,key.encrypted_key),subscription,
-    message:{payload,adminContact:email(env.GMAIL_ACCOUNT)?'mailto:'+email(env.GMAIL_ACCOUNT):env.APP_ORIGIN}
-  });
-  const result=await fetch(endpoint,{method:'POST',redirect:'manual',headers:{...Object.fromEntries(new Headers(headers)),TTL:'43200',Urgency:'high'},body,signal:AbortSignal.timeout(6000)});
+  const {d:privateKey}=await open(env,key.encrypted_key);
+  const account=email(env.GMAIL_ACCOUNT);
+  const subject=account?'mailto:'+account:env.APP_ORIGIN;
+  if(!account&&!subject?.startsWith('https://'))throw new AppError(409,'Le Web Push exige une origine HTTPS ou une adresse de contact Gmail configurée.');
+  const request=await buildPushPayload({data:payload,options:{ttl:43200,urgency:'high'}},subscription,
+    {subject,privateKey,publicKey:key.public_key});
+  const result=await fetch(subscription.endpoint,{...request,redirect:'manual',signal:AbortSignal.timeout(6000)});
   return result.status;
 }
 
@@ -45,8 +47,18 @@ export async function device(env,action,sub){
   if(action!=='subscribe')throw new AppError(400,'Action inconnue');
   if(!await reserve(env,'push-test',30))throw new AppError(429,'Limite de tests atteinte.');
   const {cursor}=await row(env,'SELECT coalesce(max(id),0) cursor FROM notifications');
-  const status=await send(env,sub,{body:'Les notifications sont activées sur cet appareil.',route:'/',tag:'test'});
-  if(status<200||status>=300)throw new AppError(502,'Test de notification refusé. Réessayez.');
+  let status;
+  try{
+    status=await send(env,sub,{body:'Message de test Maison Muezza.',route:'/',tag:'test'});
+  }catch(error){
+    if(error instanceof AppError)throw error;
+    throw new AppError(502,'Impossible de préparer ou de transmettre le test Web Push. Vérifiez la configuration serveur et la connexion au service push.');
+  }
+  if([404,410].includes(status)){
+    await run(env,'DELETE FROM push_devices WHERE id=?',id);
+    return {active:false,expired:true};
+  }
+  if(status<200||status>=300)throw new AppError(502,`Le service Web Push a refusé le test (HTTP ${status}).`);
   await run(env,`INSERT INTO push_devices VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
     encrypted_subscription=excluded.encrypted_subscription,registered_at=excluded.registered_at`,id,await seal(env,sub),cursor,now());
   return {active:true};

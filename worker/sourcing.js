@@ -72,6 +72,8 @@ async function sourceRequest(env,target,limit,etag) {
   if (!await reserve(env,'source',limit)) throw new Error('Quota sources atteint');
   const headers={'User-Agent':AGENT+'/1.0','Accept':'application/json, application/xml, text/html, text/plain'};
   if(etag) headers['If-None-Match']=etag;
+  if((await row(env,'SELECT automation_paused FROM settings WHERE id=1')).automation_paused)
+    throw new AppError(409,'Automatisations suspendues');
   return fetch(target,{redirect:'manual',headers,signal:AbortSignal.timeout(6000)});
 }
 
@@ -297,7 +299,10 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
   const id=slot||uuid();
   return lease(env,'sourcing',90,async()=>{
     const settings=await row(env,'SELECT * FROM settings WHERE id=1');
-    if(settings.automation_paused) throw new AppError(409,'Automatisations suspendues');
+    if(settings.automation_paused){
+      if(manual)throw new AppError(409,'Automatisations suspendues');
+      return null;
+    }
     if (!manual&&(await row(env,'SELECT id FROM agent_runs WHERE id=?',id))) return null;
     const started=now();
     if (settings.countries.split(',').includes('FR') && env.ENABLE_FR_REGISTRY==='1') {
@@ -325,7 +330,7 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
         started,new Date(Date.now()-120000).toISOString()),
       q(env,'INSERT INTO agent_runs(id,kind,state,started_at) VALUES (?,?,?,?)',id,manual?'Manuel':'Planifié','En cours',started),
     ]);
-    let found=0, errors=0, requests=0;
+    let found=0, errors=0, requests=0, paused=false;
     const messages=[];
     const prior=(await row(env,"SELECT count FROM quota_usage WHERE day=? AND unit='source'",day()))?.count??0;
     const recentHosts=roundStart?new Set((await rows(env,'SELECT url FROM search_strategies WHERE last_at>=?',roundStart))
@@ -395,6 +400,7 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
         }
         if(source.kind==='registry'||searchable) cooldown=new Date(Date.now()+15*60000).toISOString();
       } catch(cause) {
+        if(cause instanceof AppError&&cause.status===409){paused=true;break;}
         errors++;error=text(cause.message,180)||'Échec réseau';
         if(cause.status===429||cause.status===503||cause.retryAfter) {
           cooldown=retryAt(cause.retryAfter,source.consecutive_errors);
@@ -419,9 +425,9 @@ export async function search(env,{manual=false,slot,roundStart,actor='cron'}={})
       ]);
     }
     const pending=messages.length?null:await row(env,'SELECT min(cooldown_until) AS next FROM search_strategies WHERE active=1 AND cooldown_until>?',started);
-    const detail=messages.join(' · ') || (prior>=settings.source_limit?'Quota de recherche atteint':pending?.next?
+    const detail=paused?'Automatisations suspendues pendant ce cycle':messages.join(' · ') || (prior>=settings.source_limit?'Quota de recherche atteint':pending?.next?
       'Sources en pause, prochaine disponibilité à partir du '+pending.next.slice(0,16).replace('T',' ')+' UTC':'Aucune source autorisée prête pour ce cycle');
-    const state=requests?(errors===requests?'Erreur':'Terminé'):'Reporté';
+    const state=paused?'Interrompu':requests?(errors===requests?'Erreur':'Terminé'):'Reporté';
     await run(env,'UPDATE agent_runs SET state=?,finished_at=?,detail=?,found=? WHERE id=?',state,now(),detail,found,id);
     if(manual) await audit(env,actor,'sourcing.run',id);
     return {id,state,detail,found};

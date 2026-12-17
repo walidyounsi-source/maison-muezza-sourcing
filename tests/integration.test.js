@@ -178,6 +178,13 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   await post('/gmail/sync');
   assert.equal((await get('/messages')).data.incoming[0].body,'Bonjour Prénom');
   assert.equal((await get('/messages?box=unread')).data.list[0].body,'Bonjour Prénom');
+  await post('/messages/review',{id:'incoming',reviewed:true});
+  assert.equal((await get('/dashboard')).data.counts.unread,0);
+  assert.equal((await get('/messages?box=unread')).data.list.length,0);
+  assert.equal((await get('/messages?box=inbox')).data.list[0].reviewed,1);
+  await post('/messages/review',{id:'incoming',reviewed:false});
+  assert.equal((await get('/dashboard')).data.counts.unread,1);
+  assert.equal((await get('/messages?box=unread')).data.list.length,1);
   const {draft}=(await post('/messages/draft',{supplier_id:id,reply:true,thread:'fil'})).data;
   assert.equal(draft.parent_id,parent);
   await gmailCycle(env);
@@ -396,7 +403,8 @@ test('Web Push authentifié, test chiffré, suivi des adresses et expiration',as
     assert.equal(url,subscription.endpoint);
     assert.equal(init.redirect,'manual');
     assert.match(init.headers.authorization,/vapid/i);
-    assert.ok(init.body.byteLength>85);
+    assert.equal(init.headers['content-encoding'],'aes128gcm');
+    assert.equal(init.body.byteLength,4096);
     calls++;
     return new Response('',{status});
   });
@@ -415,6 +423,89 @@ test('Web Push authentifié, test chiffré, suivi des adresses et expiration',as
   await deliver(env);
   assert.equal(calls,4);
   assert.equal((await push('status',subscription)).data.active,false);
+  assert.deepEqual((await push('subscribe',subscription)).data,{active:false,expired:true});
+  status=403;
+  const rejected=await push('subscribe',subscription);
+  assert.equal(rejected.status,502);
+  assert.match(rejected.data.error,/HTTP 403/);
+});
+
+test('La suspension de la prospection conserve la file et le cron relève encore Gmail',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,8,10,1)});
+  const env={...environment(),ENABLE_FR_REGISTRY:'1'},cookie=await login(env);
+  const post=(path,body)=>request(env,path,'POST',body,cookie);
+  const {data:{id}}=await post('/suppliers',sample);
+  const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
+  const pending=await queue(env,{supplier,kind:'reply',content:{subject:'Demande',body:'Bonjour'}});
+  await run(env,"UPDATE outreach_queue SET status='approved' WHERE id=?",pending);
+  await run(env,'INSERT INTO email_threads(gmail_id,supplier_id,updated_at) VALUES (?,?,?)','crm-thread',id,now());
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='review',sending_paused=0",now());
+  let fetches=0,sends=0,pauseOnToken=true;
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target==='https://oauth2.googleapis.com/token'){
+      if(pauseOnToken){pauseOnToken=false;await post('/settings',{action:'pause-all'});}
+      return Response.json({access_token:'fixture'});
+    }
+    if(target.endsWith('/messages/send')){sends++;return Response.json({id:'sent',threadId:'crm-thread'});}
+    assert.match(target,/\/threads\/crm-thread\?/);
+    fetches++;
+    return Response.json({messages:[]});
+  });
+  await app.scheduled({cron:'1,16,31,46 * * * *',scheduledTime:Date.now()},env);
+  assert.equal(sends,0);
+  assert.equal((await row(env,'SELECT status FROM outreach_queue WHERE id=?',pending)).status,'approved');
+  assert.equal((await request(env,'/sourcing','GET',undefined,cookie)).data.paused,true);
+  await app.scheduled({cron:'*/15 * * * *',scheduledTime:Date.now()-60000},env);
+  assert.equal((await row(env,"SELECT count(*) n FROM agent_runs WHERE kind='Planifié'")).n,0);
+  t.mock.timers.tick(15*60000);
+  await app.scheduled({cron:'1,16,31,46 * * * *',scheduledTime:Date.now()},env);
+  assert.equal(fetches,2);
+  assert.equal(sends,0);
+  const resumed=await post('/settings',{action:'resume-automation'});
+  assert.equal(resumed.data.automation_paused,0);
+  assert.equal(resumed.data.sending_paused,0);
+  await gmailCycle(env);
+  assert.equal(sends,1);
+});
+
+test('L’envoi immédiat hors créneau n’autorise un risque commercial que sur confirmation Admin',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,7,23)});
+  const env=environment(),admin=await login(env),manager=await login(env,'manager');
+  const created=await request(env,'/suppliers','POST',{...sample,name:'Grossiste britannique fictif',country:'GB',status:'Qualifié'},admin);
+  assert.equal(created.status,200);
+  const id=created.data.id;
+  const draft=(await request(env,'/messages/draft','POST',{supplier_id:id},admin)).data;
+  const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
+  assert.equal(supplier.risk,60);
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='manual',sending_paused=1,automation_paused=1",now());
+  let sends=0;
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target==='https://oauth2.googleapis.com/token')return Response.json({access_token:'fixture'});
+    assert.match(target,/\/messages\/send$/);
+    sends++;
+    return Response.json({id:'sent',threadId:'crm-thread'});
+  });
+  const send=async (cookie,extra={})=>{
+    const item=await row(env,'SELECT * FROM outreach_queue WHERE id=?',draft.id);
+    return request(env,'/messages/draft','PATCH',{id:item.id,version:item.updated_at,action:'send-now',authorized:true,
+      supplier_version:supplier.updated_at,...extra},cookie);
+  };
+  assert.equal((await send(manager,{exceptional:true})).status,403);
+  assert.match((await send(admin)).data.error,/risque/);
+  await run(env,"INSERT INTO compliance_checks VALUES ('supplier',?,'Authenticité','risk','À vérifier',?)",id,now());
+  assert.match((await send(admin,{exceptional:true})).data.error,/conformité/);
+  await run(env,'DELETE FROM compliance_checks WHERE owner_id=?',id);
+  await run(env,"INSERT INTO suppression_list VALUES ('email',?,'Opposition',?)",supplier.email,now());
+  assert.match((await send(admin,{exceptional:true})).data.error,/non autorisée/);
+  await run(env,'DELETE FROM suppression_list WHERE value=?',supplier.email);
+  const results=await Promise.all([send(admin,{exceptional:true}),send(admin,{exceptional:true})]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+  assert.equal(sends,1);
+  assert.equal((await row(env,'SELECT gmail_id FROM outreach_queue WHERE id=?',draft.id)).gmail_id,'sent');
+  assert.equal((await row(env,'SELECT risk FROM suppliers WHERE id=?',id)).risk,60);
+  assert.equal((await row(env,"SELECT count(*) n FROM audit_logs WHERE action='outreach.exceptional-contact'")).n,1);
 });
 
 test('Passage à contacter sans preuve, puis fiche vérifiée en horaire ouvré',async t=>{

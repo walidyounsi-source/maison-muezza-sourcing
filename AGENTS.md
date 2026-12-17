@@ -10,3 +10,8 @@
 ## Autorisations
 
 Ne jamais fusionner, pousser vers une branche déclenchant un déploiement ou déployer sans autorisation explicite pour l’action concernée. Si les déclencheurs sont incertains, conserver le commit local et expliquer comment ouvrir la pull request en sécurité.
+
+## Validation locale
+
+- Utiliser D1 local et des réponses de référence pour Gmail et Web Push. Garder les données, jetons et archives de production hors du dépôt et des journaux.
+- Pour tout changement de messagerie, tester les exclusions, les quotas, la suspension, les versions de brouillon et les tentatives concurrentes. Vérifier séparément le navigateur simulé et la livraison sur appareil réel.

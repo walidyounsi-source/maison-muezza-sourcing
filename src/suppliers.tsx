@@ -75,7 +75,7 @@ function contactStatus(s:Data,m:Data|undefined,d:Data){
   if(s.status==='À vérifier'&&s.details.contactSearch==='manual')return 'Envoi suspendu · choisissez « À contacter » pour rechercher une adresse';
   if(s.status==='À vérifier')return s.published?'Adresse publiée · envoi suspendu tant que la fiche reste à vérifier':'Qualification en attente · aucune action demandée';
   if(!s.published||!s.details.outreachBasis||!s.country)return 'Envoi bloqué · vérifiez le pays, l’adresse et sa source';
-  if(s.risk>=60)return 'Envoi bloqué · risque élevé';
+  if(s.risk>=60)return 'Envoi automatique bloqué · risque élevé';
   if(!m&&s.status==='À contacter'&&d.mode!=='manual')return 'Premier contact demandé · préparation au prochain cycle Gmail si la fiche est éligible';
   if(!m)return d.mode==='manual'?'Mode manuel · préparez un brouillon dans Échanges':'Aucun premier contact programmé';
   if(m.recipient!==s.email)return 'Envoi bloqué · adresse différente du brouillon';
@@ -107,6 +107,7 @@ function ContactNotice({supplier,initial,delivery,estimate,open}:{supplier:Data;
     <div><strong>{title}</strong>
       {scheduled&&<small>{estimate.full?'Plafond du jour atteint. ':''}Estimation selon la file actuelle. La cloche confirmera l’envoi.</small>}
       {queued&&estimate?.immediate&&<small>En attente de confirmation par Gmail.</small>}
+      {!sent&&supplier.risk>=60&&<small>Consultez les raisons et les sources sur la fiche. Un administrateur peut confirmer un contact manuel si les contrôles de conformité le permettent.</small>}
     </div>
     {initial&&<button className="btn" onClick={open}>Voir les messages</button>}
   </div>;

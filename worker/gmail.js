@@ -90,9 +90,10 @@ async function access(env) {
   return grant.access_token;
 }
 
-async function gmail(env,token,path,method='GET',body) {
+async function gmail(env,token,path,method='GET',body,beforeRequest) {
   const settings=await row(env,'SELECT gmail_limit FROM settings WHERE id=1');
   if(!await reserve(env,'gmail-api',settings.gmail_limit)) throw new AppError(429,'Quota interne de messagerie atteint');
+  if(beforeRequest&&!await beforeRequest())return null;
   return google(API+path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
     body:body?JSON.stringify(body):undefined});
 }
@@ -292,49 +293,75 @@ function automaticallyQualified(env,settings,id){
     WHERE s.id=? AND s.risk<60 AND points.opportunity_score>=? AND ${automaticEligibility}`,id,automaticThreshold(settings));
 }
 
-async function dispatch(env,token,item,settings,supplier,parent) {
+async function dispatch(env,token,item,settings,supplier,parent,manual) {
   const date=unixDayParis();
   const {n,initial}=await row(env,`SELECT count(*) n,coalesce(sum(kind='initial'),0) initial FROM outreach_queue WHERE dispatch_day=?`,date);
   if(settings.simulation) return false;
   const limits=sendLimits(settings);
   if(n>=limits.sent||(item.kind==='initial'&&initial>=limits['first-contact'])) return false;
-  const claim=await run(env,`UPDATE outreach_queue SET status='sending',dispatch_day=?,updated_at=?
-    WHERE id=? AND status=? AND updated_at=? AND held=0`,date,now(),item.id,item.status,item.updated_at);
+  const claim=await run(env,`UPDATE outreach_queue SET status='sending',dispatch_day=?,updated_at=?,subject=?,body=?
+    WHERE id=? AND status=? AND updated_at=? AND (held=0 OR ?=1)`,date,now(),item.subject,item.body,item.id,item.status,item.updated_at,Number(!!manual));
   if(!claim.meta.changes) return false;
-  // Recheck the emergency switch and mutable eligibility after claiming.
+  const release=()=>run(env,"UPDATE outreach_queue SET status=?,dispatch_day=NULL,updated_at=? WHERE id=? AND status='sending'",item.status,now(),item.id);
   const gate=await row(env,'SELECT * FROM settings WHERE id=1');
-  let error=gate.automation_paused?'Automatisations suspendues':'';
+  let error='';
   if(gate.simulation) error='Simulation sans envoi';
-  if(item.kind!=='test'&&(gate.sending_paused||gate.mode==='manual'||gate.send_fault)) error='Envois suspendus';
-  if(item.supplier_id&&item.status==='draft'&&gate.mode!=='automatic')error='Validation requise';
+  const temporarilyPaused=!manual&&item.kind!=='test'&&(gate.automation_paused||gate.sending_paused||gate.mode==='manual'||gate.send_fault);
+  if(temporarilyPaused)error='Envois automatiques suspendus';
+  if(manual&&(gate.send_fault||!gate.gmail_test_at))error='Effectuez le test Gmail et résolvez les incidents d’envoi';
+  if(!manual&&!temporarilyPaused&&item.supplier_id&&item.status==='draft'&&gate.mode!=='automatic')error='Validation requise';
   if(item.kind==='report'&&(!gate.report_mail||item.recipient!==gmailAccount(env))) error='Rapports Gmail désactivés';
   if(supplier) {
     const current=await row(env,'SELECT * FROM suppliers WHERE id=?',supplier.id);
+    const reasons=JSON.parse(current.reasons);
+    const compliance=await row(env,"SELECT 1 FROM compliance_checks WHERE owner_type='supplier' AND owner_id=? AND state='risk' LIMIT 1",current.id);
     const excluded=await row(env,`SELECT value FROM suppression_list WHERE (kind='email' AND value=?) OR (kind='domain' AND value=?) OR (kind='supplier' AND value=?)`,
       item.recipient,current.domain,current.id);
-    if(excluded||(item.kind==='initial'&&(current.status==='À vérifier'||current.risk>=60||!current.country))||BLOCKED_STATUS.includes(current.status)||!current.published||current.email!==item.recipient||
+    if(excluded||(item.kind==='initial'&&(current.status==='À vérifier'||!current.country))||BLOCKED_STATUS.includes(current.status)||!current.published||current.email!==item.recipient||!email(item.recipient)||
         !JSON.parse(current.details).outreachBasis) error='Prospection non autorisée pour cette fiche';
-    if(item.kind==='initial'&&item.status==='draft'&&!await automaticallyQualified(env,gate,current.id))
+    if(compliance||reasons.includes('Restrictions de revente à vérifier'))error='Contrôles de conformité ou restrictions de revente à résoudre sur la fiche fournisseur';
+    if(current.risk>=60&&!error){
+      if(!manual)error='Risque élevé · envoi automatique bloqué';
+      else if(manual.exceptional!==true||manual.supplierVersion!==current.updated_at)error='Revoyez le risque sur la fiche et confirmez le contact exceptionnel';
+      else await audit(env,manual.actor,'outreach.exceptional-contact',item.id);
+    }
+    if(!manual&&!error&&item.kind==='initial'&&item.status==='draft'&&!await automaticallyQualified(env,gate,current.id))
       error='Qualification automatique insuffisante';
     if (item.kind.startsWith('follow')) {
       const thread=parent?.gmail_thread?await row(env,'SELECT replied_at FROM email_threads WHERE gmail_id=?',parent.gmail_thread):null;
       if(!thread||thread.replied_at) error='Relance interrompue';
     }
   }
-  if(error) {
-    const keepDraft=error==='Qualification automatique insuffisante'||gate.simulation;
-    await run(env,'UPDATE outreach_queue SET status=?,dispatch_day=NULL,error=? WHERE id=?',keepDraft?item.status:'cancelled',error,item.id);
+  if(!error&&supplier&&/spécialisée dans la revente de cosmétiques via la vente en live|reselling beauty products through live shopping/i.test(item.body)){
+    error='Ancien modèle commercial. Modifiez le brouillon avant de l’envoyer.';
+    await run(env,"UPDATE outreach_queue SET status='draft',held=1,dispatch_day=NULL,approval_at=NULL,error=?,updated_at=? WHERE id=?",error,now(),item.id);
+    if(manual)throw new AppError(409,error);
     return false;
   }
+  if(error) {
+    if(manual||temporarilyPaused||error==='Qualification automatique insuffisante'||gate.simulation)await release();
+    else await run(env,"UPDATE outreach_queue SET status='cancelled',dispatch_day=NULL,error=? WHERE id=?",error,item.id);
+    if(manual)throw new AppError(409,error);
+    return false;
+  }
+  if(manual)await audit(env,manual.actor,'outreach.manual-request',item.id);
   try {
     const response=await gmail(env,token,'/messages/send','POST',{raw:mime(item,parent,gmailAccount(env),gate.signature),
-      ...(parent?.gmail_thread?{threadId:parent.gmail_thread}:{})});
+      ...(parent?.gmail_thread?{threadId:parent.gmail_thread}:{})},async()=>{
+      const current=await row(env,`SELECT automation_paused,sending_paused,simulation,mode,send_fault,gmail_test_at,
+        EXISTS(SELECT 1 FROM gmail_connection WHERE account=?) AS connected FROM settings WHERE id=1`,gmailAccount(env));
+      if(!current.connected||current.simulation||current.send_fault)return false;
+      if(manual)return Boolean(current.gmail_test_at);
+      return item.kind==='test'||(!current.automation_paused&&!current.sending_paused&&current.mode!=='manual'&&Boolean(current.gmail_test_at));
+    });
+    if(!response){await release();return false;}
     if(item.kind==='test') await gmail(env,token,'/messages/'+encodeURIComponent(response.id)+'?format=minimal');
     await finalize(env,item,response);
     return true;
   } catch(error) {
-    if(error instanceof AppError&&error.status===429&&item.kind!=='test') {
-      await run(env,'UPDATE outreach_queue SET status=?,dispatch_day=NULL,updated_at=? WHERE id=?',item.status,now(),item.id);
+    if(error.status===429&&item.kind!=='test') {
+      await release();
+      if(manual)throw new AppError(429,'Limite Gmail atteinte. Réessayez plus tard.');
       return false;
     }
     await run(env,"UPDATE outreach_queue SET status='uncertain',error=?,updated_at=? WHERE id=?",
@@ -342,6 +369,30 @@ async function dispatch(env,token,item,settings,supplier,parent) {
     await stopSending(env,'Résultat d’envoi Gmail incertain');
     return false;
   }
+}
+
+export async function sendNow(env,item,manual) {
+  const result=await lease(env,'gmail',120,async()=>{
+    const settings=await row(env,'SELECT * FROM settings WHERE id=1');
+    if(settings.simulation||settings.send_fault||!settings.gmail_test_at)
+      throw new AppError(409,'Vérifiez la simulation, le test Gmail et les incidents avant d’envoyer');
+    if(await row(env,"SELECT 1 FROM outreach_queue WHERE status IN ('sending','uncertain') LIMIT 1"))
+      throw new AppError(409,'Vérifiez les envois Gmail en cours ou incertains avant de réessayer');
+    const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',item.supplier_id);
+    if(!supplier)throw new AppError(409,'Fiche fournisseur introuvable');
+    const parent=item.parent_id?await row(env,'SELECT * FROM outreach_queue WHERE id=?',item.parent_id):null;
+    const token=await access(env);
+    if(!token)throw new AppError(409,'Connectez Gmail avant d’envoyer');
+    const sent=await dispatch(env,token,item,settings,supplier,parent,manual);
+    if(!sent){
+      const current=await row(env,'SELECT status FROM outreach_queue WHERE id=?',item.id);
+      throw new AppError(409,current?.status==='uncertain'?'Résultat Gmail incertain. Vérifiez la boîte Envoyés avant toute nouvelle tentative.':
+        'Envoi indisponible. Vérifiez les quotas, l’état de Gmail et la version du brouillon.');
+    }
+    return {sent:true};
+  });
+  if(!result)throw new AppError(409,'Une opération Gmail est déjà en cours. Réessayez dans un instant.');
+  return result;
 }
 
 export async function testMail(env,actor) {
@@ -366,7 +417,7 @@ export async function testMail(env,actor) {
 // Start only the first contact for the supplier just added or qualified.
 export async function firstContact(env,id,ctx){
   const settings=await row(env,'SELECT * FROM settings WHERE id=1');
-  if(settings.mode==='manual')return;
+  if(settings.mode==='manual'||settings.automation_paused)return;
   const supplier=await row(env,`SELECT * FROM suppliers s WHERE id=? AND published=1 AND email<>''
     AND status IN ('Découvert','Qualifié','À contacter') AND risk<60 AND country<>''
     AND json_extract(details,'$.contactEvidence')<>'' AND json_extract(details,'$.outreachBasis')<>''
@@ -484,7 +535,6 @@ export async function estimateContact(env,item,settings){
 export async function gmailCycle(env,{manual=false,slot}={}) {
   return lease(env,'gmail',120,async()=>{
     const settings=await row(env,'SELECT * FROM settings WHERE id=1');
-    if(settings.automation_paused) return {state:'Suspendu'};
     const id=slot||uuid(), started=now();
     if(slot&&await row(env,'SELECT id FROM agent_runs WHERE id=?',slot)) return null;
     await env.DB.batch([
@@ -494,7 +544,7 @@ export async function gmailCycle(env,{manual=false,slot}={}) {
     ]);
     let state='Terminé', detail='Brouillons préparés. Gmail déconnecté.';
     try {
-      await prepare(env,settings);
+      if(!settings.automation_paused)await prepare(env,settings);
       const token=await access(env);
       if(token) {
         const uncertain=await row(env,"SELECT * FROM outreach_queue WHERE status IN ('sending','uncertain') ORDER BY updated_at LIMIT 1");
@@ -503,7 +553,7 @@ export async function gmailCycle(env,{manual=false,slot}={}) {
         for(const thread of threads) await readThread(env,token,thread);
         await run(env,'UPDATE settings SET gmail_checked_at=? WHERE id=1',now());
         detail='Conversations Maison Muezza consultées.';
-        if(!manual&&!uncertain&&!settings.simulation&&!settings.sending_paused&&settings.mode!=='manual'&&settings.gmail_test_at&&!settings.send_fault) {
+        if(!manual&&!uncertain&&!settings.automation_paused&&!settings.simulation&&!settings.sending_paused&&settings.mode!=='manual'&&settings.gmail_test_at&&!settings.send_fault) {
           const candidates=await dueMessages(env,settings,now());
           const report=await row(env,"SELECT * FROM outreach_queue WHERE kind='report' AND status='draft' ORDER BY created_at LIMIT 1");
           if(report&&settings.report_mail&&await dispatch(env,token,report,settings)) {

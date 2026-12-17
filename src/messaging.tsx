@@ -20,15 +20,24 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
   const data:Data|undefined=isDemo?{list:[],counts:{}}:r.data;
   const d=data?.delivery;
   const ready=deliveryReady(d);
+  const manualReady=isAdmin&&d?.connected&&d.gmail_test_at&&!d.simulation&&!d.send_fault;
   const automatic=(m:Data)=>d?.mode==='automatic'&&!m.held&&['initial','follow7','follow21'].includes(m.kind);
   function change(m:Data,action:string,fields={}){
     if(action==='cancel'&&!confirm('Annuler définitivement ce message ?'))return;
+    const exceptional=m.supplier_risk>=60;
+    if(action==='send-now'&&!confirm(exceptional?
+      `Autoriser exceptionnellement ce message à ${m.recipient} ?\n\nRisque ${m.supplier_risk}/100\n${m.supplier_reasons.join('\n')}`:
+      `Envoyer maintenant à ${m.recipient} ?`))return;
     void a.act(async()=>{
-      const result=await api('/messages/draft','PATCH',{id:m.id,version:m.updated_at,action,...fields});
+      const approval=action==='send-now'?{authorized:true,exceptional,supplier_version:m.supplier_version}:{};
+      const result=await api('/messages/draft','PATCH',{id:m.id,version:m.updated_at,action,...approval,...fields}).catch(error=>{
+        r.refresh();throw error;
+      });
       if(action==='save'&&tab==='queued')switchTab('review');
-      setEdit(action==='hold'?result.draft:null);
+      if(action==='send-now')switchTab('sent');
+      setEdit(action==='hold'?{...m,...result.draft}:null);
       r.refresh();
-    },action==='hold'?'':action==='save'?'Brouillon enregistré. Envoi en pause.':action==='cancel'?'Message annulé.':
+    },action==='hold'?'':action==='send-now'?'Message accepté par Gmail.':action==='save'?'Brouillon enregistré. Envoi en pause.':action==='cancel'?'Message annulé.':
        ready?'Envoi programmé au prochain créneau autorisé.':'Message validé. Envoi en attente de reprise.');
   }
   const list=data?.list;
@@ -52,10 +61,11 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
         <button key={key} className={key===tab?'active':''} onClick={()=>switchTab(key)}>{label} {counts?.[key]}</button>)}</div>}
     </div>
     {(supplier||query)&&<small>Les compteurs indiquent les totaux avant filtrage.</small>}
-    {d&&<p className="mail-meta">{!d.connected?'Gmail déconnecté. Contactez l’administrateur.':!ready?'Envois suspendus. Les messages validés restent en attente.':
+    {d&&<p className="mail-meta">{!d.connected?'Gmail déconnecté. Contactez l’administrateur.':
       tab==='sent'?counts.sent+' e-mails fournisseurs envoyés au total · '+counts.today+' aujourd’hui (Paris)':
       group==='inbox'?'Dernière vérification Gmail · '+formatDate(d.gmail_checked_at,true):
-      group==='drafts'?'Les messages en file partent automatiquement selon les horaires et plafonds. Modifier suspend l’envoi.':''}</p>}
+      group==='drafts'?(ready?'Les messages en file partent automatiquement selon les horaires et plafonds. Modifier suspend l’envoi.':
+        'Envois automatiques suspendus. Les messages validés restent en attente.') : ''}</p>}
     {!data?<Loading/>:!list?.length?<div className="panel"><Empty icon={<Mail size={22}/>}>Aucun message dans cette vue.</Empty></div>:
       <div className="stack">{list.map((m:Data)=><Section key={m.id||m.gmail_id} title={m.subject||'Sans objet'}
         action={<Badge tone={statusTone(m.status)}>{(m.classification&&!m.reviewed?'Non lu · ':'')+(m.classification||(m.held?'En pause':m.status==='approved'||m.status==='draft'&&automatic(m)?(ready?'Programmé':'En attente'):statuses[m.status]||m.status))}</Badge>}>
@@ -66,6 +76,7 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
           {m.error&&<span className="muted">{m.error}</span>}
           <div className="page-actions">
             {group==='drafts'&&<>
+              {manualReady&&<button className="btn" disabled={a.busy} onClick={()=>change(m,'send-now')}>{m.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
               {m.status==='draft'&&!automatic(m)&&<button className="btn primary" disabled={a.busy} onClick={()=>change(m,'approve')}>Valider l’envoi</button>}
               <button className="btn" disabled={a.busy} onClick={()=>change(m,'hold')}>Modifier</button>
               <button className="btn quiet" disabled={a.busy} onClick={()=>change(m,'cancel')}>Annuler l’envoi</button>
@@ -73,9 +84,13 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
             {m.classification&&<>
               <button className="btn primary" disabled={a.busy} onClick={()=>void a.act(async()=>{
                 const result=await api('/messages/draft','POST',{supplier_id:m.supplier_id,reply:true,thread:m.gmail_thread});
-                setEdit(result.draft);r.refresh();switchTab('drafts');setQuery('');
+                setEdit({...m,...result.draft});r.refresh();switchTab('drafts');setQuery('');
               })}>Répondre</button>
-              {!m.reviewed&&<button className="btn" onClick={()=>void a.act(async()=>{await api('/messages/review','POST',{id:m.gmail_id});r.refresh();})}>Marquer comme lu</button>}
+              {!isDemo&&<button className="btn" disabled={a.busy} onClick={()=>void a.act(async()=>{
+                await api('/messages/review','POST',{id:m.gmail_id,reviewed:!m.reviewed});
+                if(tab==='unread'&&!m.reviewed&&page>0&&list.length===1)setPage(page-1);
+                r.refresh();
+              })}>{m.reviewed?'Marquer comme non lu':'Marquer comme lu'}</button>}
             </>}
             {m.supplier_id&&<button className="btn quiet" onClick={()=>navigate('/fournisseurs/'+m.supplier_id)}>Voir la fiche</button>}
             {isAdmin&&['sending','uncertain'].includes(m.status)&&<button className="btn danger" onClick={()=>void a.act(async()=>{
@@ -103,6 +118,7 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
         <div className="page-actions">
           <button type="submit" className="btn" value="save" disabled={a.busy}>Enregistrer le brouillon</button>
           <button type="submit" className="btn primary" value="approve" disabled={a.busy}>Valider l’envoi</button>
+          {manualReady&&<button type="submit" className="btn" value="send-now" disabled={a.busy}>{edit.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
         </div>
       </form>
     </Modal>}
@@ -123,8 +139,8 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
     <PageHead title="Paramètres" subtitle="Pilotez les cycles, les accès Gmail et les limites de fonctionnement." actions={<>
       <button className="btn danger" disabled={isDemo||a.busy} onClick={()=>call('/settings',{action:'pause'},'Envois suspendus.')}>
         <CirclePause size={17}/> Suspendre les envois</button>
-      <button className="btn" disabled={isDemo||a.busy} onClick={()=>call('/settings',{action:s.automation_paused?'resume-search':'pause-all'})}>
-        {s.automation_paused?'Reprendre les recherches':'Suspendre les automatisations'}</button>
+      <button className="btn" disabled={isDemo||a.busy} onClick={()=>call('/settings',{action:s.automation_paused?'resume-automation':'pause-all'})}>
+        {s.automation_paused?'Reprendre les automatisations':'Suspendre les automatisations'}</button>
     </>}/>
     <Feedback error={r.error||a.error||(gmailStatus==='error'?'Autorisation Gmail refusée ou incomplète. Vérifiez le compte, les autorisations et l’URL de rappel.':'')}
       notice={a.notice||(gmailStatus==='connected'?'Gmail connecté. Effectuez un test avant d’activer les envois.':'')}/>
