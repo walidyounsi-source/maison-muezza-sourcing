@@ -1,14 +1,19 @@
 import {AppError,row,rows} from './db.js';
 import {text} from './domain.js';
 import {unixDayParis} from './operations.js';
+import {businessDaysSince,followupAllowed,followupKinds} from './followups.js';
 
 const pending="o.supplier_id IS NOT NULL AND o.status IN ('draft','approved')";
-const needsReview="o.status='draft' AND (o.held=1 OR o.kind='reply' OR (SELECT mode FROM settings WHERE id=1)<>'automatic')";
+const needsReview=`o.status='draft' AND (o.held=1 OR o.kind='reply' OR (SELECT mode FROM settings WHERE id=1)<>'automatic'
+  OR (o.kind IN ${followupKinds} AND (SELECT followup_auto FROM settings WHERE id=1)=0))`;
 const boxes={
   drafts:pending,
   review:pending+' AND '+needsReview,
   queued:pending+' AND NOT ('+needsReview+')',
   scheduled:pending+" AND o.status='approved' AND o.dispatch_mode='scheduled'",
+  followups:pending+` AND o.kind IN ${followupKinds} AND EXISTS (SELECT 1 FROM suppliers s
+    JOIN outreach_queue initial ON initial.id=o.parent_id JOIN email_threads t ON t.gmail_id=initial.gmail_thread
+    WHERE s.id=o.supplier_id AND t.replied_at IS NULL AND ${followupAllowed})`,
   sent:"o.supplier_id IS NOT NULL AND o.status='sent'",
   internal:"o.supplier_id IS NULL AND o.status NOT IN ('uncertain','sending','cancelled')",
   incidents:"o.status IN ('uncertain','sending','cancelled')"
@@ -18,7 +23,7 @@ const incomingBoxes={inbox:"m.folder='inbox'",unread:"m.folder='inbox' AND m.rev
 
 export function delivery(env){
   return row(env,`SELECT mode,coalesce(outreach_mail,max_mail) AS max_mail,coalesce(outreach_new,max_new) AS max_new,
-    signature,simulation,gmail_minutes,opportunity_threshold,sending_paused,automation_paused,gmail_test_at,send_fault,gmail_checked_at,
+    signature,simulation,gmail_minutes,opportunity_threshold,sending_paused,automation_paused,gmail_test_at,send_fault,gmail_checked_at,followup_auto,
     EXISTS(SELECT 1 FROM gmail_connection) AS connected FROM settings WHERE id=1`);
 }
 
@@ -27,7 +32,7 @@ export function mailCounts(env){
     ${['manual','scheduled','automatic'].map(mode=>`count(*) FILTER (WHERE ${boxes.sent} AND dispatch_mode='${mode}') AS sent_${mode}`).join(',')},
     count(*) FILTER (WHERE ${boxes.sent} AND dispatch_day=?) AS today,
     count(*) FILTER (WHERE dispatch_day=? AND kind='initial') AS used_initial,
-    count(*) FILTER (WHERE dispatch_day=?) AS used_total,
+    coalesce(sum(recipient_count) FILTER (WHERE dispatch_day=?),0) AS used_total,
     ${Object.entries(incomingBoxes).map(([name,condition])=>`(SELECT count(*) FROM email_messages m WHERE ${condition}) AS ${name}`).join(',')}
     FROM outreach_queue o`,...Array(3).fill(unixDayParis()));
 }
@@ -39,15 +44,17 @@ export async function mailbox(env,params){
   const query=text(params.get('q'),150);
   const supplier=text(params.get('supplier'),80);
   const offset=Math.max(0,parseInt(params.get('offset'))||0);
-  const supplierFields='s.name AS supplier,s.risk AS supplier_risk,s.reasons AS supplier_reasons,s.updated_at AS supplier_version';
+  const supplierFields='s.name AS supplier,s.email AS supplier_email,s.score AS supplier_score,s.confidence AS supplier_confidence,s.risk AS supplier_risk,s.reasons AS supplier_reasons,s.updated_at AS supplier_version';
+  const followupFields=box==='followups'?`,CASE WHEN o.kind='follow7' THEN (SELECT sent_at FROM outreach_queue WHERE id=o.parent_id)
+    ELSE (SELECT sent_at FROM outreach_queue WHERE parent_id=o.parent_id AND kind='follow7' AND status='sent') END AS last_contact`:'';
   const source=received?
     `m.*,s.id AS supplier_id,${supplierFields} FROM email_messages m JOIN email_threads t ON m.gmail_thread=t.gmail_id JOIN suppliers s ON t.supplier_id=s.id`:
-    `o.*,${supplierFields},coalesce(o.gmail_thread,(SELECT parent.gmail_thread FROM outreach_queue parent WHERE parent.id=o.parent_id)) AS conversation
+    `o.*,${supplierFields}${followupFields},coalesce(o.gmail_thread,(SELECT parent.gmail_thread FROM outreach_queue parent WHERE parent.id=o.parent_id)) AS conversation
       FROM outreach_queue o LEFT JOIN suppliers s ON s.id=o.supplier_id`;
   const fields=received?"m.sender||' '||m.subject||' '||m.body":"o.recipient||' '||o.subject||' '||o.body";
   const direction=params.get('direction')==='asc'?'ASC':'DESC';
-  const dateField=received?'m.received_at':box==='sent'?'o.sent_at':box==='scheduled'?'o.scheduled_at':'o.created_at';
-  const order=`${dateField} ${direction},${received?'m.gmail_id':'o.id'}`;
+  const dateField=received?'m.received_at':box==='sent'?'o.sent_at':['scheduled','followups'].includes(box)?'o.scheduled_at':'o.created_at';
+  const order=`${dateField} ${box==='followups'&&!params.has('direction')?'ASC':direction},${received?'m.gmail_id':'o.id'}`;
   const date=(name)=>{const value=params.get(name);return /^\d{4}-\d{2}-\d{2}$/.test(value??'')?value:'';};
   const properties=['status','category'].flatMap(name=>Array(2).fill(text(params.get(name),90)));
   const read=params.get('read');
@@ -58,7 +65,8 @@ export async function mailbox(env,params){
     AND (?='' OR s.status=?) AND (?='' OR s.category=?)
     AND (?='' OR ${dateField}>=?) AND (?='' OR ${dateField}<date(?,'+1 day')) ${filesOnly} ${readFilter}
     ORDER BY ${order} LIMIT 26 OFFSET ?`,supplier,supplier,query,...properties,...Array(2).fill(date('from')),...Array(2).fill(date('to')),offset);
-  const list=items.slice(0,25).map(item=>({...item,supplier_reasons:JSON.parse(item.supplier_reasons??'[]')}));
+  const list=items.slice(0,25).map(item=>({...item,supplier_reasons:JSON.parse(item.supplier_reasons??'[]'),
+    ...(box==='followups'?{business_wait:businessDaysSince(item.last_contact),followups_sent:item.kind==='follow21'?1:0}:{})}));
   const files=received&&list.length?await rows(env,`SELECT f.message_id,f.size,d.id,d.name,d.state FROM gmail_files f
     JOIN documents d ON d.id=f.document_id WHERE f.message_id IN (${list.map(()=>'?').join(',')})`,...list.map(m=>m.gmail_id)):[];
   return {list,files,more:items.length>25,counts:await mailCounts(env),delivery:await delivery(env)};

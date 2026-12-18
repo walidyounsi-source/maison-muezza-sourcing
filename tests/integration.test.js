@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import PostalMime from 'postal-mime';
 import app from '../worker/index.js';
 import { afterDays, now } from '../worker/domain.js';
 import { reserve, row, run } from '../worker/db.js';
@@ -25,12 +26,13 @@ function environment() {
           first(){return stmt.get(...args)??null;},
           all(){return {results:stmt.all(...args),meta:{}};},
           async run(){return {meta:stmt.run(...args)};},
+          batch(){return stmt.columns().length?this.all():{meta:stmt.run(...args)};},
         };
       }};
     },
     batch(statements){
       sqlite.exec('BEGIN');
-      try {const result=statements.map(s=>s.all());sqlite.exec('COMMIT');return result;}
+      try {const result=statements.map(s=>s.batch());sqlite.exec('COMMIT');return result;}
       catch(error){sqlite.exec('ROLLBACK');throw error;}
     },
   };
@@ -139,7 +141,7 @@ test('Gmail de test simulé, plafonds, synchronisation limitée aux fils CRM et 
   assert.equal((await request(env,'/gmail/test','POST',{authorized:true},cookie)).data.sent,true);
   assert.equal((await request(env,'/settings','POST',{action:'mode',mode:'automatic',authorized:true},cookie)).status,200);
   assert.equal((await gmailCycle(env,{manual:true})).state,'Terminé');
-  assert.equal((await row(env,"SELECT status FROM outreach_queue WHERE kind='follow7'")).status,'cancelled');
+  assert.equal(await row(env,"SELECT status FROM outreach_queue WHERE kind='follow7'"),null);
   assert.equal((await row(env,'SELECT classification FROM email_messages')).classification,'Désinscription');
   assert.equal((await row(env,'SELECT count(*) n FROM suppression_list')).n,1);
   await request(env,'/settings','POST',{action:'pause'},cookie);
@@ -216,6 +218,64 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   assert.match(events[1].title,/À valider/);
 });
 
+test('Relances à J+3 et J+7 ouvrés du dernier envoi, préférences indépendantes et arrêt au retour fournisseur',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,5,5,10)});
+  const env=environment();
+  let admin=await login(env),manager=await login(env,'manager');
+  const {data:{id}}=await request(env,'/suppliers','POST',sample,admin);
+  const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
+  const initial=await queue(env,{supplier,content:{subject:'Demande',body:'Bonjour'}});
+  await run(env,"UPDATE outreach_queue SET status='sent',sent_at=?,gmail_thread='crm-followup' WHERE id=?",now(),initial);
+  await run(env,"INSERT INTO email_threads(gmail_id,supplier_id,updated_at) VALUES ('crm-followup',?,?)",id,now());
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,"UPDATE settings SET gmail_test_at=?,mode='automatic',sending_paused=0",now());
+  let version='empty',messages=[],sends=0;
+  t.mock.method(globalThis,'fetch',async target=>{
+    if(target==='https://oauth2.googleapis.com/token')return Response.json({access_token:'fixture'});
+    if(target.endsWith('/messages/send')){sends++;return Response.json({id:'reminder-'+sends,threadId:'crm-followup'});}
+    assert.match(target,/threads\/crm-followup\?/);
+    return Response.json({historyId:version,messages});
+  });
+  const at=async(day,hour=10)=>{
+    t.mock.timers.setTime(Date.UTC(2026,5,day,hour));
+    admin=await login(env);manager=await login(env,'manager');
+  };
+  const box=async()=> (await request(env,'/messages?box=followups','GET',undefined,manager)).data.list;
+  const config={action:'followups',first_days:3,second_days:7,automatic:true,notifications:false};
+  await at(9);await gmailCycle(env);assert.equal((await box()).length,0);
+  await at(10);await gmailCycle(env);
+  const [first]=await box();
+  assert.equal(first.kind,'follow7');assert.equal(first.business_wait,3);assert.equal(first.followups_sent,0);
+  assert.equal(sends,0);
+  assert.equal((await row(env,"SELECT count(*) n FROM notifications WHERE route='/messagerie?vue=followups'")).n,1);
+  const later=new Date(Date.UTC(2026,5,11,10)).toISOString();
+  const manage=(item,action,scheduled_at)=>request(env,'/messages/followup','PATCH',
+    {id:item.id,version:item.updated_at,action,scheduled_at},manager);
+  assert.equal((await manage(first,'postpone',later)).status,200);
+  assert.equal((await manage(first,'abandon')).status,409);
+  assert.equal((await request(env,'/settings','POST',config,manager)).status,403);
+  assert.equal((await request(env,'/settings','POST',config,admin)).status,200);
+  await gmailCycle(env);assert.equal(sends,0);
+  await at(11);
+  version='automatic';
+  messages=[{id:'away',payload:{headers:[{name:'From',value:sample.email},{name:'Subject',value:'Out of office'}]}}];
+  await Promise.all([gmailCycle(env),gmailCycle(env)]);
+  assert.equal(sends,1);
+  assert.equal((await row(env,'SELECT replied_at FROM email_threads')).replied_at,null);
+  await at(19);await gmailCycle(env);assert.equal((await box()).length,0);
+  await at(22);await request(env,'/settings','POST',{...config,automatic:false},admin);
+  await gmailCycle(env);
+  const [second]=await box();
+  assert.equal(second.kind,'follow21');assert.equal(second.business_wait,7);assert.equal(second.followups_sent,1);
+  assert.equal((await row(env,"SELECT count(*) n FROM notifications WHERE route='/messagerie?vue=followups'")).n,1);
+  version='human';messages.push({id:'quote',payload:{headers:[{name:'From',value:sample.email},{name:'Subject',value:'Devis pour votre demande'}]}});
+  const result=await request(env,'/messages/draft','PATCH',{id:second.id,version:second.updated_at,action:'send-now',authorized:true},admin);
+  assert.equal(result.status,409);
+  assert.equal(sends,1);
+  assert.equal((await row(env,'SELECT status FROM outreach_queue WHERE id=?',second.id)).status,'cancelled');
+  assert.equal((await box()).length,0);
+});
+
 test('Gestion télécharge et importe les pièces du fil CRM, sans accès aux autres messages',async t=>{
   const env=environment(),cookie=await login(env,'manager');
   const supplier=(await request(env,'/suppliers','POST',sample,cookie)).data.id;
@@ -258,6 +318,83 @@ test('Gestion télécharge et importe les pièces du fil CRM, sans accès aux au
   assert.equal(catalogue.quotations[0].supplier_id,supplier);
   mail.threadId='autre';
   assert.equal((await load(doc)).status,409);
+});
+
+test('Répondre à tous et transférer conservent les bons destinataires, références et pièces jointes',async t=>{
+  const env=environment(),admin=await login(env),manager=await login(env,'manager');
+  const {data:{id}}=await request(env,'/suppliers','POST',sample,admin);
+  const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
+  const initial=await queue(env,{supplier,content:{subject:'Demande',body:'Bonjour'}});
+  await run(env,"UPDATE outreach_queue SET status='sent',sent_at=?,gmail_thread='crm-reply' WHERE id=?",now(),initial);
+  await run(env,"INSERT INTO email_threads(gmail_id,supplier_id,updated_at,history_id) VALUES ('crm-reply',?,?,'avant-migration')",id,now());
+  await run(env,`INSERT INTO email_messages(gmail_id,gmail_thread,sender,subject,body,classification,received_at)
+    VALUES ('message-source','crm-reply',?,'Re: Demande','Le catalogue est prêt.','Catalogue reçu',?)`,sample.email,now());
+  await run(env,"INSERT INTO documents VALUES ('original-file',?,'catalogue.txt','Gmail','À importer','Fichier de test',?)",id,now());
+  await run(env,"INSERT INTO gmail_files VALUES ('original-file','message-source',0,8)");
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  await run(env,'UPDATE settings SET gmail_test_at=? WHERE id=1',now());
+  const sent=[];
+  t.mock.method(globalThis,'fetch',async (target,init)=>{
+    if(target==='https://oauth2.googleapis.com/token')return Response.json({access_token:'fixture'});
+    if(target.endsWith('/messages/send')){
+      sent.push(JSON.parse(init.body));
+      return Response.json({id:'sent-'+sent.length,threadId:sent.at(-1).threadId??'forward-new'});
+    }
+    if(target.endsWith('/messages/message-source?format=full'))return Response.json({id:'message-source',threadId:'crm-reply',
+      payload:{parts:[{filename:'catalogue.txt',body:{size:8,data:btoa('Original')}}]}});
+    assert.match(target,/threads\/crm-reply\?format=full/);
+    return Response.json({historyId:'current',messages:[{id:'message-source',payload:{headers:[
+      {name:'From',value:'"Ventes, France" <'+sample.email+'>'},{name:'To',value:'mailbox@example.com, other@example.net'},
+      {name:'Cc',value:'cc@example.net, CONTACT@SUPPLIER.EXAMPLE.COM'},{name:'Bcc',value:'private@example.net'},
+      {name:'Message-ID',value:'<received@example.net>'},{name:'References',value:'<previous@example.net>'},
+    ]}}]});
+  });
+  await gmailCycle(env,{manual:true});
+  assert.equal((await row(env,'SELECT count(*) n FROM email_messages')).n,1);
+  const compose=(mode,message_id='message-source')=>request(env,'/messages/draft','POST',
+    {supplier_id:id,compose:mode,thread:'crm-reply',message_id},manager);
+  assert.equal((await compose('reply-all','unrelated')).status,404);
+  const {data:{draft}}=await compose('reply-all');
+  assert.deepEqual(JSON.parse(draft.recipients),{to:[sample.email,'other@example.net'],cc:['cc@example.net'],bcc:[]});
+  const fields={to:sample.email+', other@example.net',cc:'cc@example.net',bcc:'copy@example.net'};
+  const patch=(message,action,cookie,extra={})=>request(env,'/messages/draft','PATCH',
+    {id:message.id,version:message.updated_at,action,recipients:fields,...extra},cookie);
+  assert.equal((await patch(draft,'approve',manager)).status,403);
+  assert.equal((await patch(draft,'approve',admin)).status,400);
+  const attachment=(version,extra)=>request(env,'/messages/attachment','POST',{id:draft.id,version,...extra},manager);
+  assert.equal((await attachment(draft.updated_at,{action:'add',name:'interdit.html',data:'AA=='})).status,415);
+  const added=await attachment(draft.updated_at,{action:'add',name:'Tarif été.txt',data:Buffer.from('Tarif local').toString('base64')});
+  assert.equal(added.status,200);
+  assert.equal(added.data.files[0].size,11);
+  assert.equal((await attachment(draft.updated_at,{action:'remove',file_id:added.data.files[0].id})).status,409);
+  const updated={...draft,updated_at:added.data.version};
+  await run(env,"INSERT INTO suppression_list VALUES ('email','copy@example.net','Exclu',?)",now());
+  assert.equal((await patch(updated,'send-now',admin,{authorized:true})).status,409);
+  await run(env,"DELETE FROM suppression_list WHERE value='copy@example.net'");
+  await run(env,'UPDATE settings SET outreach_mail=3 WHERE id=1');
+  assert.equal((await patch(updated,'send-now',admin,{authorized:true})).status,409);
+  await run(env,'UPDATE settings SET outreach_mail=10 WHERE id=1');
+  assert.equal((await patch(updated,'send-now',admin,{authorized:true})).status,200);
+  const raw=Buffer.from(sent[0].raw,'base64url');
+  const parsed=await PostalMime.parse(raw);
+  assert.equal(sent[0].threadId,'crm-reply');
+  assert.match(raw.toString(),/In-Reply-To: <received@example.net>/);
+  assert.match(raw.toString(),/References: <previous@example.net>\r\n <received@example.net>/);
+  assert.deepEqual(parsed.to.map(x=>x.address),[sample.email,'other@example.net']);
+  assert.deepEqual(parsed.cc.map(x=>x.address),['cc@example.net']);
+  assert.deepEqual(parsed.bcc.map(x=>x.address),['copy@example.net']);
+  assert.equal(parsed.attachments[0].filename,'Tarif été.txt');
+  assert.equal(Buffer.from(parsed.attachments[0].content).toString(),'Tarif local');
+  assert.equal((await row(env,'SELECT recipient_count FROM outreach_queue WHERE id=?',draft.id)).recipient_count,4);
+  const {data:{draft:forward}}=await compose('forward');
+  assert.equal(forward.recipient,'');
+  assert.match(forward.body,/Le catalogue est prêt/);
+  const copied=await request(env,'/messages/attachment','POST',{id:forward.id,version:forward.updated_at,action:'original',file_id:'original-file'},manager);
+  assert.equal(copied.status,200);
+  assert.equal((await patch({...forward,updated_at:copied.data.version},'send-now',admin,{authorized:true,recipients:{to:'partner@example.net',cc:'',bcc:''}})).status,200);
+  assert.equal(sent[1].threadId,undefined);
+  assert.doesNotMatch(Buffer.from(sent[1].raw,'base64url').toString(),/In-Reply-To|private@example.net/);
+  assert.equal(Buffer.from((await PostalMime.parse(Buffer.from(sent[1].raw,'base64url'))).attachments[0].content).toString(),'Original');
 });
 
 test('Gmail synchronise la lecture dans les deux sens uniquement sur les messages CRM',async t=>{
@@ -581,7 +718,7 @@ test('L’envoi immédiat hors créneau n’autorise un risque commercial que su
   assert.match((await send(admin,{exceptional:true})).data.error,/conformité/);
   await run(env,'DELETE FROM compliance_checks WHERE owner_id=?',id);
   await run(env,"INSERT INTO suppression_list VALUES ('email',?,'Opposition',?)",supplier.email,now());
-  assert.match((await send(admin,{exceptional:true})).data.error,/non autorisée/);
+  assert.match((await send(admin,{exceptional:true})).data.error,/exclu des envois/);
   await run(env,'DELETE FROM suppression_list WHERE value=?',supplier.email);
   const results=await Promise.all([send(admin,{exceptional:true}),send(admin,{exceptional:true})]);
   assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);

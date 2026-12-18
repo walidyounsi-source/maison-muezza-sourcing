@@ -2,11 +2,13 @@ import {deliver,device} from './push.js';
 import {conversation,mailbox,delivery} from './mailbox.js';
 import {AppError,audit,q,readBody,row,rows,run} from './db.js';
 import {BLOCKED_STATUS,CHECKS,draft,email,list,MARKET,makeQueries,now,text,url,uuid} from './domain.js';
-import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailConfigured,gmailCycle,gmailStatus,organizeMessages,queue,reviewMessage,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
+import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailAccount,gmailConfigured,gmailCycle,gmailStatus,organizeMessages,queue,recipientsExcluded,reviewMessage,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
+import {allRecipients,attachmentLimit,changeOutgoingFile,draftVersion,mailRecipients,originalFiles,outgoingFiles,recipientLimit,recipientsFromForm,replyRecipients} from './mail-compose.js';
+import {manageFollowup} from './followups.js';
 import {overview,reports,nextSearch} from './overview.js';
 import {systemInformation} from './system.js';
 import {due,EXTRA_CRON,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
-import {sameOrigin,session,sessionCookie,sha64,signIn} from './security.js';
+import {b64,sameOrigin,session,sessionCookie,sha64,signIn} from './security.js';
 import {approvedSource,saveSupplier,search} from './sourcing.js';
 import {parseSupplier} from './db.js';
 
@@ -50,6 +52,11 @@ async function updateSettings(env,b,actor) {
   } else if(b.action==='report-mail') {
     admin(actor);
     await run(env,'UPDATE settings SET report_mail=? WHERE id=1',Number(b.enabled===true));
+  } else if(b.action==='followups') {
+    admin(actor);
+    if(typeof b.automatic!=='boolean'||typeof b.notifications!=='boolean')throw new AppError(400,'Choisissez les préférences de relance.');
+    await run(env,'UPDATE settings SET followup_first_days=?,followup_second_days=?,followup_auto=?,followup_notifications=? WHERE id=1',
+      count(b.first_days,1,30),count(b.second_days,1,30),Number(b.automatic),Number(b.notifications));
   } else if(b.action==='qualification') {
     admin(actor);
     await run(env,'UPDATE settings SET opportunity_threshold=? WHERE id=1',count(b.threshold,35,100));
@@ -141,7 +148,7 @@ async function supplierRoute(env,id,method,b,actor,ctx) {
 
 async function api(env,request,path,params,actor,ctx) {
   const method=request.method;
-  const b=['POST','PATCH','PUT','DELETE'].includes(method)?await readBody(request):{};
+  const b=['POST','PATCH','PUT','DELETE'].includes(method)?await readBody(request,path==='/messages/attachment'?1450000:undefined):{};
   const get=method==='GET';
   const post=method==='POST';
 
@@ -316,6 +323,27 @@ async function api(env,request,path,params,actor,ctx) {
   if(path==='/gmail/status'&&get) return gmailStatus(env);
   if(path==='/messages'&&get&&params.has('box')) return mailbox(env,params);
   if(path==='/messages/conversation'&&get) return conversation(env,params);
+  if(path==='/messages/followup'&&method==='PATCH')return manageFollowup(env,b,actor);
+  if(path==='/messages/attachment'&&post){
+    const item=await row(env,'SELECT * FROM outreach_queue WHERE id=? AND supplier_id IS NOT NULL',validId(b.id));
+    if(!item)throw new AppError(404,'Brouillon introuvable');
+    if(!['add','remove','original'].includes(b.action))throw new AppError(400,'Action inconnue');
+    if(b.action!=='add'&&(!b.file_id||typeof b.file_id!=='string'))throw new AppError(400,'Identifiant de pièce jointe requis');
+    let original=null;
+    if(b.action==='original'){
+      if(item.status!=='draft'||!item.held||b.version!==item.updated_at)throw new AppError(409,'Le brouillon a changé');
+      const file=await row(env,`SELECT f.size,d.name FROM gmail_files f JOIN documents d ON d.id=f.document_id
+        WHERE f.document_id=? AND f.message_id=?`,validId(b.file_id),item.source_message);
+      if(!file||item.compose_mode!=='forward')throw new AppError(404,'Pièce d’origine introuvable');
+      const stored=await outgoingFiles(env,item.id);
+      if(stored.length>=3||stored.reduce((total,x)=>total+x.size,0)+file.size>attachmentLimit)
+        throw new AppError(413,'Maximum de trois fichiers et 1 Mio au total par message');
+      const response=await downloadFile(env,validId(b.file_id));
+      const value=b64(await response.arrayBuffer()).replace(/-/g,'+').replace(/_/g,'/');
+      original={name:file.name,data:value.padEnd(Math.ceil(value.length/4)*4,'=')};
+    }
+    return changeOutgoingFile(env,item,b,original);
+  }
   if(path==='/messages'&&get) return {
     delivery:await row(env,`SELECT mode,sending_paused,automation_paused,gmail_test_at,send_fault,
       EXISTS(SELECT 1 FROM gmail_connection) AS connected FROM settings WHERE id=1`),
@@ -331,32 +359,48 @@ async function api(env,request,path,params,actor,ctx) {
     if(!supplier.email||!supplier.published||BLOCKED_STATUS.includes(supplier.status))
       throw new AppError(409,'Une adresse professionnelle publiée et une fiche active sont requises');
     const settings=await row(env,'SELECT signature FROM settings WHERE id=1');
-    const initial=!b.recommendation&&!b.reply;
-    let parent=null,content=draft(supplier,settings.signature,b.recommendation?'recommendation':'initial');
-    if(b.reply){
+    const responding=Boolean(b.reply||b.compose);
+    const initial=!b.recommendation&&!responding;
+    const compose=b.compose??(b.message_id?'reply':null);
+    if(compose&&!['reply','reply-all','forward'].includes(compose))throw new AppError(400,'Mode de rédaction inconnu');
+    let parent=null,source=null,recipients=null,content=draft(supplier,settings.signature,b.recommendation?'recommendation':'initial');
+    if(responding){
       parent=await row(env,"SELECT * FROM outreach_queue WHERE supplier_id=? AND status='sent' AND gmail_thread=? ORDER BY sent_at DESC LIMIT 1",
         supplier.id,validId(b.thread));
       if(!parent) throw new AppError(409,'Conversation Maison Muezza introuvable');
-      content={subject:parent.subject,body:supplier.country==='FR'?
+      if(compose){
+        source=await row(env,'SELECT * FROM email_messages WHERE gmail_id=? AND gmail_thread=? AND folder<>\'trash\'',validId(b.message_id),parent.gmail_thread);
+        if(!source)throw new AppError(404,'Message d’origine introuvable dans ce fil');
+        recipients=compose==='forward'?{to:[],cc:[],bcc:[]}:replyRecipients(source,gmailAccount(env),compose,supplier.email);
+      }
+      content={subject:source?.subject||parent.subject,body:supplier.country==='FR'?
         'Bonjour,\n\nMerci pour votre retour. Pourriez-vous préciser vos conditions professionnelles et la disponibilité des références ?\n\n'+settings.signature:
         'Hi,\n\nThank you for getting back to us. Could you share your wholesale terms and confirm availability?\n\n'+settings.signature};
+      if(compose==='forward'){
+        content.subject=/^(tr|fwd?):/i.test(content.subject)?content.subject:'Tr: '+content.subject;
+        content.body='Bonjour,\n\n\n\n--- Message transféré ---\nDe '+source.sender+'\nReçu le '+source.received_at+
+          '\nObjet '+source.subject+'\n\n'+source.body;
+      }
     }
-    const id=await queue(env,{supplier,kind:initial?'initial':'reply',parent,content});
-    if(!id&&b.reply){
-      const existing=await row(env,`SELECT * FROM outreach_queue WHERE parent_id=? AND kind='reply' AND status IN ('draft','approved')
-        ORDER BY updated_at DESC,id LIMIT 1`,parent.id);
+    const id=await queue(env,{supplier,kind:initial?'initial':'reply',parent,content,compose,source:source?.gmail_id??null,
+      recipients,recipient:recipients?.to[0]??(compose==='forward'?'':undefined)});
+    if(!id&&responding){
+      const existing=await row(env,`SELECT * FROM outreach_queue WHERE parent_id=? AND kind='reply' AND source_message IS ?
+        AND compose_mode IS ? AND status IN ('draft','approved') ORDER BY updated_at DESC,id LIMIT 1`,parent.id,source?.gmail_id??null,compose);
       if(existing){
-        const version=new Date(Math.max(Date.now(),Date.parse(existing.updated_at)+1)).toISOString();
+        const version=draftVersion(existing);
         const held=await run(env,`UPDATE outreach_queue SET held=1,status='draft',approval_at=NULL,updated_at=?
           WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,version,existing.id,existing.updated_at);
-        if(held.meta.changes)return {id:existing.id,draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',existing.id)};
+        if(held.meta.changes)return {id:existing.id,draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',existing.id),files:await outgoingFiles(env,existing.id),
+          originals:compose==='forward'?await originalFiles(env,source.gmail_id):[]};
       }
       throw new AppError(409,'Une réponse est déjà prise en charge. Actualisez la messagerie.');
     }
     if(!id) throw new AppError(409,'Une prise de contact existe déjà pour ce fournisseur');
     if(initial&&supplier.status!=='À vérifier') await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=?",supplier.id);
     await audit(env,actor.role,'outreach.draft',id);
-    if(b.reply) return {id,draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id)};
+    if(responding) return {id,draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id),files:[],
+      originals:compose==='forward'?await originalFiles(env,source.gmail_id):[]};
     return {id};
   }
   if(path==='/messages/draft'&&method==='PATCH') {
@@ -378,11 +422,25 @@ async function api(env,request,path,params,actor,ctx) {
         if(b.authorized!==true||!b.version)throw new AppError(400,'Confirmez l’action sur cette version du message');
       }
       if(b.version&&b.version!==item.updated_at)throw new AppError(409,'Ce brouillon a changé. Actualisez la messagerie.');
-      const version=new Date(Math.max(Date.now(),Date.parse(item.updated_at)+1)).toISOString();
+      const version=draftVersion(item);
+      const recipients=b.recipients===undefined?mailRecipients(item):recipientsFromForm(b.recipients,gmailAccount(env));
+      const recipient=recipients.to[0]??'';
+      const storedRecipients=b.recipients===undefined?item.recipients:JSON.stringify(recipients);
+      if(['approve','schedule','send-now'].includes(b.action)){
+        const addresses=allRecipients(recipients);
+        if(!recipient||addresses.length>recipientLimit)throw new AppError(400,'Saisissez un destinataire et respectez la limite de cinq adresses.');
+        const supplier=await findSupplier(env,item.supplier_id);
+        if(!item.compose_mode&&recipient!==supplier.email)throw new AppError(409,'Le premier destinataire doit correspondre à la fiche fournisseur.');
+        if(item.compose_mode==='forward'||recipient!==supplier.email||addresses.length>1){
+          admin(actor);
+          if(b.authorized!==true||!b.version)throw new AppError(400,'Confirmez tous les destinataires de cette version du message.');
+        }
+        if(await recipientsExcluded(env,supplier,addresses))throw new AppError(409,'Un destinataire ou fournisseur est exclu des envois.');
+      }
       if(b.action==='autosave'){
         if(!b.version||typeof b.subject!=='string'||typeof b.body!=='string')throw new AppError(400,'Version et contenu du brouillon requis');
-        const saved=await run(env,`UPDATE outreach_queue SET subject=?,body=?,updated_at=?
-          WHERE id=? AND updated_at=? AND status='draft' AND held=1`,text(b.subject,150),b.body.slice(0,8000),version,id,item.updated_at);
+        const saved=await run(env,`UPDATE outreach_queue SET subject=?,body=?,updated_at=?,recipient=?,recipients=?
+          WHERE id=? AND updated_at=? AND status='draft' AND held=1`,text(b.subject,150),b.body.slice(0,8000),version,recipient,storedRecipients,id,item.updated_at);
         if(!saved.meta.changes)throw new AppError(409,'Mettez l’envoi en pause avant de modifier cette version');
         return {version};
       }
@@ -390,7 +448,8 @@ async function api(env,request,path,params,actor,ctx) {
         const updated=await run(env,`UPDATE outreach_queue SET held=1,status='draft',approval_at=NULL,updated_at=?
           WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,version,id,item.updated_at);
         if(!updated.meta.changes)throw new AppError(409,'Message déjà pris en charge');
-        return {draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id)};
+        return {draft:await row(env,'SELECT * FROM outreach_queue WHERE id=?',id),files:await outgoingFiles(env,id),
+          originals:item.compose_mode==='forward'?await originalFiles(env,item.source_message):[]};
       }
       const scheduling=b.action==='schedule';
       if(b.action==='unschedule'&&item.dispatch_mode!=='scheduled')throw new AppError(409,'Ce message n’est pas programmé');
@@ -411,10 +470,10 @@ async function api(env,request,path,params,actor,ctx) {
       const updatedBody=/\bstop\b/i.test(body)?body:body+'\n\n'+optOut;
       const {signature}=await row(env,'SELECT signature FROM settings WHERE id=1');
       const signed=signedBody(updatedBody,signature);
-      if(b.action==='send-now')return sendNow(env,{...item,subject,body:signed},{actor:actor.role,exceptional:b.exceptional,supplierVersion:b.supplier_version});
-      const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,held=?,updated_at=?,approval_at=?,scheduled_at=?,dispatch_mode=?
+      if(b.action==='send-now')return sendNow(env,{...item,subject,body:signed,recipient,recipients:storedRecipients},{actor:actor.role,exceptional:b.exceptional,supplierVersion:b.supplier_version});
+      const update=await run(env,`UPDATE outreach_queue SET subject=?,body=?,status=?,held=?,updated_at=?,approval_at=?,scheduled_at=?,dispatch_mode=?,recipient=?,recipients=?
         WHERE id=? AND updated_at=? AND status IN ('draft','approved')`,subject,signed,status,Number(status==='draft'),version,
-        status==='approved'?now():null,scheduledAt,scheduling?'scheduled':null,id,item.updated_at);
+        status==='approved'?now():null,scheduledAt,scheduling?'scheduled':null,recipient,storedRecipients,id,item.updated_at);
       if(!update.meta.changes) throw new AppError(409,'Le statut du message a changé');
     }
     await audit(env,actor.role,'outreach.'+text(b.action,50),id);

@@ -42,7 +42,7 @@ function Notifications({role,navigate}:{role:Role;navigate:(path:string)=>void})
     return ()=>{active=false;clearInterval(timer);window.removeEventListener('focus',refresh);};
   },[open]);
   const [all,setAll]=useState(false);
-  const attention=events.filter(event=>event.route.includes('vue=inbox')||event.route.includes('vue=incidents')||event.route.includes('section=gmail')||event.title.startsWith('À valider')||event.title.startsWith('E-mail introuvable'));
+  const attention=events.filter(event=>event.route.includes('vue=inbox')||event.route.includes('vue=incidents')||event.route.includes('vue=followups')||event.route.includes('section=gmail')||event.title.startsWith('À valider')||event.title.startsWith('E-mail introuvable'));
   const count=attention.filter(event=>event.id>seen).length;
   const visible=all?events:attention;
   return <>

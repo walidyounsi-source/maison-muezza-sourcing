@@ -5,8 +5,26 @@ import { api, Badge, CATEGORIES, type Data, deliveryReady, Empty, Filter, Feedba
 import {BudgetStatus,demoQuota,QuotaCards} from './quotas';
 
 const statuses:Record<string,string>={draft:'Brouillon',approved:'Validé',sent:'Envoyé',cancelled:'Annulé',uncertain:'À vérifier',sending:'En cours'};
-const tabs:Record<string,string>={inbox:'Boîte de réception',drafts:'Brouillons',scheduled:'Programmés',sent:'Envoyés',archive:'Archivés',starred:'Favoris',trash:'Corbeille',incidents:'Incidents',internal:'Internes'};
-const draftBoxes=['drafts','queued','review','scheduled'];
+const tabs:Record<string,string>={inbox:'Boîte de réception',drafts:'Brouillons',followups:'Fournisseurs à relancer',scheduled:'Programmés',sent:'Envoyés',archive:'Archivés',starred:'Favoris',trash:'Corbeille',incidents:'Incidents',internal:'Internes'};
+const draftBoxes=['drafts','queued','review','scheduled','followups'];
+const recipientFields={to:'À',cc:'CC',bcc:'CCI'};
+type RecipientFields=Record<keyof typeof recipientFields,string>;
+type DraftFields={subject:string;body:string;recipients:RecipientFields};
+const storedRecipients=(m:Data):RecipientFields=>{
+  const saved=m.recipients?JSON.parse(m.recipients):{to:[m.recipient||''],cc:[],bcc:[]};
+  return {to:saved.to.join(', '),cc:saved.cc.join(', '),bcc:saved.bcc.join(', ')};
+};
+const formRecipients=(fields:Record<string,FormDataEntryValue>):RecipientFields=>({to:String(fields.to??''),cc:String(fields.cc??''),bcc:String(fields.bcc??'')});
+const recipientSummary=(fields:RecipientFields)=>Object.entries(recipientFields).map(([field,label])=>
+  fields[field as keyof RecipientFields].trim()?`${label} · ${fields[field as keyof RecipientFields]}`:'').filter(Boolean).join('\n');
+function fileBase64(file:File){
+  return new Promise<string>((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(String(reader.result).split(',')[1]);
+    reader.onerror=()=>reject(new Error('Impossible de lire ce fichier.'));
+    reader.readAsDataURL(file);
+  });
+}
 const localInput=(date:Date)=>new Date(+date-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
 function businessSlot(hour:number){
   const date=new Date();
@@ -44,7 +62,8 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
   const [edit,setEdit]=useState<Data|null>(null),[query,setQuery]=useState(''),[search,setSearch]=useState(''),[page,setPage]=useState(0);
   const [filters,setFilters]=useState<Record<string,string>>({}),[selected,setSelected]=useState<string[]>([]);
   const [sendAt,setSendAt]=useState('');
-  const [pendingDraft,setPendingDraft]=useState<{subject:string;body:string}|null>(null);
+  const [postpone,setPostpone]=useState<Data|null>(null);
+  const [pendingDraft,setPendingDraft]=useState<DraftFields|null>(null);
   const [autoSaveError,setAutoSaveError]=useState(''),[saveStatus,setSaveStatus]=useState('');
   const saving=useRef(false);
   useEffect(()=>{
@@ -63,8 +82,8 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
   const d=data?.delivery;
   const ready=deliveryReady(d);
   const manualReady=isAdmin&&d?.connected&&d.gmail_test_at&&!d.simulation&&!d.send_fault;
-  const automatic=(m:Data)=>d?.mode==='automatic'&&!m.held&&['initial','follow7','follow21'].includes(m.kind);
-  const saveDraft=useCallback(async (message:Data,fields:{subject:string;body:string})=>{
+  const automatic=(m:Data)=>d?.mode==='automatic'&&!m.held&&(m.kind==='initial'||d.followup_auto&&['follow7','follow21'].includes(m.kind));
+  const saveDraft=useCallback(async (message:Data,fields:DraftFields)=>{
     if(saving.current)return false;
     saving.current=true;
     setSaveStatus('Enregistrement du brouillon…');
@@ -107,21 +126,27 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
     if(saving.current)return;
     if(action==='cancel'&&!confirm('Annuler définitivement ce message ?'))return;
     const exceptional=m.supplier_risk>=60;
+    const recipients='to' in fields?formRecipients(fields):storedRecipients(m);
+    const summary=recipientSummary(recipients);
+    const extended=m.compose_mode==='forward'||recipients.to.toLowerCase().trim()!==m.supplier_email||!!(recipients.cc.trim()||recipients.bcc.trim());
     if(action==='send-now'&&!confirm(exceptional?
-      `Autoriser exceptionnellement ce message à ${m.recipient} ?\n\nRisque ${m.supplier_risk}/100\n${m.supplier_reasons.join('\n')}`:
-      `Envoyer maintenant à ${m.recipient} ?`))return;
+      `Autoriser exceptionnellement cet envoi ?\n${summary}\n\nRisque ${m.supplier_risk}/100\n${m.supplier_reasons.join('\n')}`:
+      `Envoyer maintenant ?\n${summary}`))return;
+    if(action==='approve'&&extended&&isAdmin&&!confirm(`Valider cet envoi ?\n${summary}`))return;
     void a.act(async()=>{
-      const approval:Data=action==='send-now'?{authorized:true,exceptional,supplier_version:m.supplier_version}:{};
+      const approval:Data=action==='send-now'?{authorized:true,exceptional,supplier_version:m.supplier_version}:
+        action==='approve'&&extended&&isAdmin?{authorized:true}:{};
       if(action==='schedule'){
         const when=new Date(sendAt);
         if(!Number.isFinite(+when)||+when<=Date.now()||localInput(when)!==sendAt)throw new Error('Choisissez une date et une heure futures valides.');
         const description=when.toLocaleString('fr-FR',{timeZoneName:'shortOffset'});
-        if(!confirm(`Programmer ce message à ${m.recipient} pour le ${description} ?`))return;
+        if(!confirm(`Programmer ce message pour le ${description} ?\n${summary}`))return;
         approval.authorized=true;
         approval.scheduled_at=when.toISOString();
       }
       if(action==='unschedule')approval.authorized=true;
-      const result=await api('/messages/draft','PATCH',{id:m.id,version:m.updated_at,action,...fields,...approval}).catch(error=>{
+      const result=await api('/messages/draft','PATCH',{id:m.id,version:m.updated_at,action,...fields,...approval,
+        ...('to' in fields?{recipients}:{})}).catch(error=>{
         r.refresh();throw error;
       });
       if(action==='save'&&tab==='queued')switchTab('review');
@@ -130,10 +155,36 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
       if(action==='unschedule')switchTab('drafts');
       if(action==='hold')setSendAt(m.dispatch_mode==='scheduled'?localInput(new Date(m.scheduled_at)):'');
       setPendingDraft(null);setAutoSaveError('');setSaveStatus('');
-      setEdit(action==='hold'?{...m,...result.draft}:null);
+      setEdit(action==='hold'?{...m,...result.draft,files:result.files,originals:result.originals}:null);
       r.refresh();
     },action==='hold'||action==='schedule'?'':action==='unschedule'?'Programmation annulée. Brouillon conservé.':action==='send-now'?'Message accepté par Gmail.':action==='save'?'Brouillon enregistré. Envoi en pause.':action==='cancel'?'Message annulé.':
        ready?'Envoi programmé au prochain créneau autorisé.':'Message validé. Envoi en attente de reprise.');
+  }
+  function composeMessage(m:Data,compose:string){
+    void a.act(async()=>{
+      const result=await api('/messages/draft','POST',{supplier_id:m.supplier_id,compose,thread:m.gmail_thread,message_id:m.gmail_id});
+      setSendAt('');setPendingDraft(null);setAutoSaveError('');setSaveStatus('');
+      setEdit({...m,...result.draft,conversation:m.gmail_thread,files:result.files,originals:result.originals});
+      r.refresh();switchTab('drafts');setQuery('');
+    });
+  }
+  function changeFile(action:string,file?:File,id?:string){
+    if(!edit||saving.current||a.busy)return;
+    void a.act(async()=>{
+      if(file&&(!file.size||file.size>1048576))throw new Error('Choisissez un fichier non vide de 1 Mio maximum.');
+      const payload=file?{name:file.name,data:await fileBase64(file)}:{file_id:id};
+      const {version,files}=await api('/messages/attachment','POST',{action,id:edit.id,version:edit.updated_at,...payload});
+      setEdit(current=>current?.id===edit.id?{...current,updated_at:version,files}:current);
+    });
+  }
+  function manageFollowup(message:Data,action:string,when?:string){
+    if(action==='abandon'&&!confirm(`Abandonner le suivi de ${message.supplier} ?`))return;
+    void a.act(async()=>{
+      const date=when?new Date(when):null;
+      if(action==='postpone'&&(!date||!Number.isFinite(+date)||localInput(date)!==when))throw new Error('Choisissez une date et une heure valides.');
+      await api('/messages/followup','PATCH',{id:message.id,version:message.updated_at,action,scheduled_at:date?.toISOString()});
+      setPostpone(null);r.refresh();
+    },action==='abandon'?'Suivi abandonné.':'Relance reportée.');
   }
   function organize(action:string,ids:string[]){
     if(action==='trash'&&!confirm(`Placer ${ids.length===1?'ce message':`${ids.length} messages`} dans la corbeille ?`))return;
@@ -172,7 +223,7 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
         <label className="field">Catégorie<select value={filters.category??''} onChange={event=>filter('category',event.target.value)}><option value="">Toutes</option><Options values={CATEGORIES}/></select></label>
         <label className="field">Du<input type="date" value={filters.from??''} onChange={event=>filter('from',event.target.value)}/></label>
         <label className="field">Au<input type="date" value={filters.to??''} onChange={event=>filter('to',event.target.value)}/></label>
-        <label className="field">Ordre<select value={filters.direction??'desc'} onChange={event=>filter('direction',event.target.value)}><option value="desc">Plus récents</option><option value="asc">Plus anciens</option></select></label>
+        <label className="field">Ordre<select value={filters.direction??(tab==='followups'?'asc':'desc')} onChange={event=>filter('direction',event.target.value)}><option value="desc">Plus récents</option><option value="asc">Plus anciens</option></select></label>
         {inbound&&tab!=='unread'&&<label className="field">Lecture<select value={filters.read??''} onChange={event=>filter('read',event.target.value)}><option value="">Tous</option><option value="read">Lus</option><option value="unread">Non lus</option></select></label>}
         {inbound&&<label className="checkbox"><input type="checkbox" checked={filters.files==='1'} onChange={event=>filter('files',event.target.checked?'1':'')}/>Avec pièce jointe</label>}
       </div>
@@ -190,6 +241,7 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
       tab==='sent'?`${counts.sent} e-mails envoyés · ${counts.today} aujourd’hui (Paris) · ${counts.sent_manual} immédiats · ${counts.sent_scheduled} programmés · ${counts.sent_automatic} automatiques`:
       inbound?'Dernière vérification Gmail · '+formatDate(d.gmail_checked_at,true):
       tab==='scheduled'?'L’envoi est traité au premier passage Gmail après l’heure choisie, selon la suspension, les quotas et les contrôles du fournisseur.':
+      tab==='followups'?'La boîte Gmail est vérifiée avant tout envoi de relance.':
       group==='drafts'?(ready?'Les messages en file partent automatiquement selon les horaires et plafonds. Modifier suspend l’envoi.':
         'Envois automatiques suspendus. Les messages validés restent en attente.') : ''}</p>}
     {!data?<Loading/>:!list?.length?<div className="panel"><Empty icon={<Mail size={22}/>}>Aucun message dans cette vue.</Empty></div>:
@@ -197,6 +249,10 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
         action={<Badge tone={statusTone(m.status)}>{(m.classification&&!m.reviewed?'Non lu · ':'')+(m.classification||(m.held?'En pause':
           m.status==='approved'&&m.dispatch_mode==='scheduled'?'Programmé':m.status==='approved'||m.status==='draft'&&automatic(m)?(ready?'Programmé':'En attente'):statuses[m.status]||m.status))}</Badge>}>
         <div className="padded stack"><small>{m.supplier||'Maison Muezza'} · {m.recipient||m.sender} · {formatDate(m.received_at||m.sent_at||m.created_at,true)}</small>
+          {!inbound&&m.recipients&&<small className="message-body">{recipientSummary(storedRecipients(m))}</small>}
+          {tab==='followups'&&<small>Dernier envoi {formatDate(m.last_contact,true)} · {m.business_wait} j ouvré(s) sans réponse · {m.followups_sent} relance(s) envoyée(s)
+            {' · '}Pertinence {m.supplier_score}/100 · Confiance {m.supplier_confidence}/100
+            {Date.parse(m.scheduled_at)>Date.now()&&` · Échéance ${formatDate(m.scheduled_at,true)} (Paris)`}</small>}
           {inbound&&<label className="checkbox"><input type="checkbox" checked={selected.includes(m.gmail_id)}
             disabled={a.busy||selected.length>=8&&!selected.includes(m.gmail_id)} onChange={event=>setSelected(items=>
               event.target.checked?[...items,m.gmail_id]:items.filter(id=>id!==m.gmail_id))}/>Sélectionner {m.subject||'ce message'}</label>}
@@ -207,18 +263,18 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
           {m.error&&<span className="muted">{m.error}</span>}
           <div className="page-actions">
             {drafting&&<>
-              {manualReady&&<button className="btn" disabled={a.busy} onClick={()=>change(m,'send-now')}>{m.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
+              {manualReady&&<button className="btn" disabled={a.busy} onClick={()=>change(m,'send-now')}>{tab==='followups'?'Relancer immédiatement':m.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
               {m.status==='draft'&&!automatic(m)&&<button className="btn primary" disabled={a.busy} onClick={()=>change(m,'approve')}>Valider l’envoi</button>}
               <button className="btn" disabled={a.busy} onClick={()=>change(m,'hold')}>Modifier</button>
-              {m.dispatch_mode==='scheduled'?isAdmin&&<button className="btn quiet" disabled={a.busy} onClick={()=>change(m,'unschedule')}>Annuler la programmation</button>:
+              {tab==='followups'?<>
+                <button className="btn" disabled={a.busy} onClick={()=>setPostpone(m)}>Reporter</button>
+                <button className="btn quiet" disabled={a.busy} onClick={()=>manageFollowup(m,'abandon')}>Abandonner le suivi</button>
+              </>:m.dispatch_mode==='scheduled'?isAdmin&&<button className="btn quiet" disabled={a.busy} onClick={()=>change(m,'unschedule')}>Annuler la programmation</button>:
                 <button className="btn quiet" disabled={a.busy} onClick={()=>change(m,'cancel')}>Annuler l’envoi</button>}
             </>}
             {m.classification&&<>
-              {tab!=='trash'&&<button className="btn primary" disabled={a.busy} onClick={()=>void a.act(async()=>{
-                const result=await api('/messages/draft','POST',{supplier_id:m.supplier_id,reply:true,thread:m.gmail_thread});
-                setSendAt('');setPendingDraft(null);setAutoSaveError('');setSaveStatus('');
-                setEdit({...m,...result.draft,conversation:m.gmail_thread});r.refresh();switchTab('drafts');setQuery('');
-              })}>Répondre</button>}
+              {tab!=='trash'&&Object.entries({reply:'Répondre','reply-all':'Répondre à tous',forward:'Transférer'}).map(([mode,label])=>
+                <button key={mode} className={mode==='reply'?'btn primary':'btn'} disabled={a.busy} onClick={()=>composeMessage(m,mode)}>{label}</button>)}
               {!isDemo&&<button className="btn" disabled={a.busy} onClick={()=>void a.act(async()=>{
                 await api('/messages/review','POST',{id:m.gmail_id,reviewed:!m.reviewed});
                 if(tab==='unread'&&!m.reviewed&&page>0&&list.length===1)setPage(page-1);
@@ -236,27 +292,49 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
       <button className="btn" disabled={!page} onClick={()=>{setPage(page-1);setSelected([]);}}>Précédent</button> Page {page+1}
       <button className="btn" disabled={!data?.more} onClick={()=>{setPage(page+1);setSelected([]);}}>Suivant</button>
     </div>}
+    {postpone&&<Modal title="Reporter la relance" close={()=>setPostpone(null)}>
+      <Feedback error={a.error}/>
+      <Form label="Reporter" busy={a.busy} onSubmit={form=>manageFollowup(postpone,'postpone',String(form.get('when')??''))}>
+        <Field label={`Nouvelle échéance (${Intl.DateTimeFormat().resolvedOptions().timeZone})`} name="when" type="datetime-local" required/>
+      </Form>
+    </Modal>}
     {edit&&<Modal title="Modifier le message" close={closeEditor}>
       <Feedback error={a.error||autoSaveError}/>
       {edit.conversation&&<ThreadHistory key={edit.conversation} thread={edit.conversation}/>}
-      <p>À {edit.recipient}</p>
       <p className="muted">L’envoi reste en pause jusqu’à validation. La signature est automatique.</p>
       {saveStatus&&<small role="status">{saveStatus}</small>}
       <form className="form" onInput={event=>{
         const {name}=event.target as HTMLInputElement;
-        if(name==='subject'||name==='body'){
-          const form=new FormData(event.currentTarget);
+        if(name==='subject'||name==='body'||Object.hasOwn(recipientFields,name)){
+          const form=Object.fromEntries(new FormData(event.currentTarget));
           setAutoSaveError('');
-          setPendingDraft({subject:String(form.get('subject')??''),body:String(form.get('body')??'')});
+          setPendingDraft({subject:String(form.subject??''),body:String(form.body??''),recipients:formRecipients(form)});
         }
       }} onSubmit={event=>{
         event.preventDefault();
         const action=(event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')||'save';
         change(edit,action,Object.fromEntries(new FormData(event.currentTarget)));
       }}>
+        <div className="form-grid">
+          {Object.entries(recipientFields).map(([field,label])=><label key={field} className="field">{label}
+            <input name={field} autoComplete="off" defaultValue={storedRecipients(edit)[field as keyof RecipientFields]} maxLength={1800}/>
+          </label>)}
+        </div>
+        <small>Séparez les adresses par des virgules. Un envoi à plusieurs destinataires ou un transfert exige une validation Admin.</small>
         <Field label="Objet" name="subject" value={edit.subject} required/>
         <label className="field">Message<textarea name="body" aria-label="Message" rows={12} required maxLength={8000}
           defaultValue={d?.signature && edit.body.endsWith('\n'+d.signature)?edit.body.slice(0,-d.signature.length).trimEnd():edit.body}/></label>
+        <fieldset className="record stack"><legend>Pièces jointes</legend>
+          <label className="field">Joindre un fichier<input type="file" accept=".pdf,.xlsx,.csv,.png,.jpg,.jpeg,.docx,.txt"
+            disabled={a.busy||saving.current} onChange={event=>{
+              const file=event.target.files?.[0];event.target.value='';if(file)changeFile('add',file);
+            }}/></label>
+          <small>Trois fichiers maximum, 1 Mio au total.</small>
+          {edit.files?.map((file:Data)=><div className="row" key={file.id}><span>{file.name} · {Math.ceil(file.size/1024)} Kio</span>
+            <button type="button" className="btn" disabled={a.busy||saving.current} onClick={()=>changeFile('remove',undefined,file.id)}>Retirer {file.name}</button></div>)}
+          {edit.originals?.map((file:Data)=><button type="button" className="btn" key={file.id}
+            disabled={a.busy||saving.current||file.size>1048576} onClick={()=>changeFile('original',undefined,file.id)}>Joindre l’original {file.name}</button>)}
+        </fieldset>
         {manualReady&&edit.supplier_risk<60&&<fieldset className="record stack">
           <legend>Programmer l’envoi</legend>
           <label className="field">Date et heure ({Intl.DateTimeFormat().resolvedOptions().timeZone})
@@ -365,6 +443,17 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
         </div>
       </Section>
     </div>}
+    {tab==='gmail'&&<div className="spaced"><Section title="Relances fournisseurs"><div className="padded">
+      <Form busy={isDemo||!isAdmin||a.busy} onSubmit={form=>call('/settings',{action:'followups',first_days:form.get('first_days'),
+        second_days:form.get('second_days'),automatic:form.has('automatic'),notifications:form.has('notifications')},'Préférences de relance enregistrées.')}>
+        <div className="form-grid">
+          <Field label="Jours ouvrés avant la première relance" name="first_days" type="number" min={1} max={30} value={s.followup_first_days??3} required/>
+          <Field label="Jours ouvrés après l’envoi de la première relance" name="second_days" type="number" min={1} max={30} value={s.followup_second_days??7} required/>
+        </div>
+        <label className="checkbox"><input name="automatic" type="checkbox" defaultChecked={!!s.followup_auto}/> Envoyer les relances en mode automatique</label>
+        <label className="checkbox"><input name="notifications" type="checkbox" defaultChecked={s.followup_notifications!==0}/> Notifier les nouvelles suggestions de relance</label>
+      </Form>
+    </div></Section></div>}
     {tab==='quotas'&&<>
       <Section title="Quotas internes configurables" action={<Badge tone={s.automation_paused?'neutral':'green'}>{s.automation_paused?'Automatisation suspendue':'Automatisation planifiée'}</Badge>}>
         <QuotaCards quotas={isDemo?demoQuota:value.quota}/>
@@ -388,7 +477,7 @@ export function Settings({isDemo,isAdmin,initial}:{isDemo:boolean;isAdmin:boolea
               {['5 / 10','10 / 20','20 / 40','30 / 60','50 / 100'].map((limits,i)=><option key={i} value={i} disabled={i>(s.outreach_tier??0)+1}>{limits}</option>)}
             </Select>
             <Field label="Nouveaux contacts par jour" name="outreach_new" type="number" min={1} max={50} value={s.outreach_new??s.max_new} required/>
-            <Field label="Total des envois par jour" name="outreach_mail" type="number" min={1} max={100} value={s.outreach_mail??s.max_mail} required/>
+            <Field label="Destinataires par jour" name="outreach_mail" type="number" min={1} max={100} value={s.outreach_mail??s.max_mail} required/>
             <label className="checkbox"><input type="checkbox" name="authorized"/> J’ai vérifié les indicateurs disponibles et je valide cette augmentation.</label>
           </Form>
         </div></Section>

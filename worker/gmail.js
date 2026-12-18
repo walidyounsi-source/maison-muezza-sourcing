@@ -2,6 +2,8 @@ import {AppError,audit,lease,q,reserve,row,rows,run} from './db.js';
 import {afterDays,BLOCKED_STATUS,MARKET,classifyReply,draft,email,now,sendingWindow,text,url,uuid} from './domain.js';
 import {unb64,b64,decode,encode,open,seal,sha64} from './security.js';
 import {nextScheduledSlot,sendLimits,unixDayParis} from './operations.js';
+import {allRecipients,mailRecipients,outgoingFiles,recipientLimit,replyHeaders} from './mail-compose.js';
+import {followupCandidates,followupTiming} from './followups.js';
 
 const API='https://gmail.googleapis.com/gmail/v1/users/me';
 export const gmailAccount = env => email(env.GMAIL_ACCOUNT);
@@ -124,27 +126,43 @@ export function signedBody(body,signature='L’équipe Maison Muezza') {
   return clean+'\n\n'+signature;
 }
 
-export function mime(item,parent,sender,signature) {
+export function mime(item,parent,sender,signature,source=null,files=[]) {
   const iso64=value=>encode(value).replace(/-/g,'+').replace(/_/g,'/');
   const encoded=value=>{const s=iso64(value);return s+'='.repeat((4-s.length%4)%4);};
   const subject=text(item.subject,150).replace(/[\r\n]/g,' ');
-  const headers=['From: Maison Muezza <'+email(sender)+'>','To: '+email(item.recipient),'Subject: =?UTF-8?B?'+encoded(subject)+'?=',
-    'Message-ID: <'+messageID(item.id)+'>','MIME-Version: 1.0','Content-Type: text/plain; charset=UTF-8',
-    'Content-Transfer-Encoding: base64'];
-  if(parent) headers.push('In-Reply-To: <'+messageID(parent.id)+'>','References: <'+messageID(parent.id)+'>');
-  return encode(headers.join('\r\n')+'\r\n\r\n'+(encoded(signedBody(item.body,signature)).match(/.{1,76}/g)||[]).join('\r\n'));
+  const wrap=value=>(value.match(/.{1,76}/g)||[]).join('\r\n');
+  const recipients=mailRecipients(item);
+  const headers=['From: Maison Muezza <'+email(sender)+'>',...Object.entries({To:recipients.to,Cc:recipients.cc,Bcc:recipients.bcc})
+    .filter(([,values])=>values.length).map(([field,values])=>field+': '+values.map(email).join(',\r\n ')),
+    'Subject: '+(subject.match(/.{1,12}/gu)??['']).map(chunk=>'=?UTF-8?B?'+encoded(chunk)+'?=').join('\r\n '),
+    'Message-ID: <'+messageID(item.id)+'>','MIME-Version: 1.0'];
+  if(parent&&item.compose_mode!=='forward'){
+    const metadata=source?.reply_headers?JSON.parse(source.reply_headers):null;
+    const target=metadata?.id??'<'+messageID(parent.id)+'>';
+    const references=[...new Set([...(metadata?.references??[]),target])];
+    headers.push('In-Reply-To: '+target,'References: '+references.join('\r\n '));
+  }
+  const plain=['Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64','',wrap(encoded(signedBody(item.body,signature)))];
+  if(!files.length)return encode([...headers,...plain].join('\r\n'));
+  const boundary='muezza-'+uuid();
+  return encode([...headers,'Content-Type: multipart/mixed; boundary="'+boundary+'"','','--'+boundary,...plain,
+    ...files.flatMap(file=>['--'+boundary,'Content-Type: application/octet-stream','Content-Transfer-Encoding: base64',
+      'Content-Disposition: attachment;'," filename*=UTF-8''"+encodeURIComponent(file.name).replace(/['()*]/g,char=>'%'+char.charCodeAt(0).toString(16)),
+      '',wrap(file.data)]),'--'+boundary+'--',''].join('\r\n'));
 }
 
-export async function queue(env,{supplier,kind='initial',parent=null,content,recipient,reportId=null,at=now()}) {
+export async function queue(env,{supplier,kind='initial',parent=null,content,recipient,reportId=null,at=now(),source=null,compose=null,recipients=null}) {
   const id=uuid(), created=now();
   const {signature}=await row(env,'SELECT signature FROM settings WHERE id=1');
   const result=await run(env,`INSERT INTO outreach_queue
-    (id,supplier_id,parent_id,recipient,kind,subject,body,status,scheduled_at,created_at,updated_at,report_id,held)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ?=0 OR NOT EXISTS
-    (SELECT 1 FROM outreach_queue WHERE parent_id=? AND kind='reply' AND status IN ('draft','approved','sending'))
+    (id,supplier_id,parent_id,recipient,kind,subject,body,status,scheduled_at,created_at,updated_at,report_id,held,source_message,compose_mode,recipients)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ?=0 OR NOT EXISTS
+    (SELECT 1 FROM outreach_queue WHERE parent_id=? AND kind='reply' AND source_message IS ? AND compose_mode IS ?
+      AND status IN ('draft','approved','sending','uncertain'))
     ON CONFLICT DO NOTHING`,
-    id,supplier?.id??null,parent?.id??null,recipient||supplier.email,kind,text(content.subject,150),signedBody(text(content.body,8000),signature),
-    'draft',at,created,created,reportId,Number(kind==='reply'&&!!parent),Number(kind==='reply'&&!!parent),parent?.id??null);
+    id,supplier?.id??null,parent?.id??null,recipient??supplier.email,kind,text(content.subject,150),signedBody(text(content.body,8000),signature),
+    'draft',at,created,created,reportId,Number(kind==='reply'&&!!parent),source,compose,recipients?JSON.stringify(recipients):null,
+    Number(kind==='reply'&&!!parent),parent?.id??null,source,compose);
   return result.meta.changes?id:null;
 }
 
@@ -315,22 +333,30 @@ async function updateGmailLabels(env,thread,previous,messages){
 async function readThread(env,token,thread,syncLabels) {
   const path='/threads/'+encodeURIComponent(thread.gmail_id);
   let current;
-  if(thread.history_id) {
+  if(thread.history_id&&thread.compose_headers_checked) {
     current=await gmail(env,token,path+'?format=minimal&fields=historyId'+(syncLabels?',messages(id,labelIds)':''));
     if(current.historyId===thread.history_id) {
       await run(env,'UPDATE email_threads SET checked_at=? WHERE gmail_id=?',now(),thread.gmail_id);
-      return;
+      return true;
     }
   }
   const previous=new Map((await rows(env,'SELECT gmail_id,reviewed,folder,starred FROM email_messages WHERE gmail_thread=?',thread.gmail_id)).map(r=>[r.gmail_id,r]));
   if(syncLabels&&current?.messages?.length&&current.messages.every(mail=>!inboundGmail(mail)||previous.has(mail.id))){
     await updateGmailLabels(env,thread.gmail_id,previous,current.messages);
     await run(env,'UPDATE email_threads SET checked_at=?,history_id=? WHERE gmail_id=?',now(),current.historyId??null,thread.gmail_id);
-    return;
+    return true;
   }
   const response=await gmail(env,token,path+'?format=full&fields=historyId,messages(id,internalDate,labelIds,snippet,payload)');
   const messages=response.messages??[];
   if(syncLabels)await updateGmailLabels(env,thread.gmail_id,previous,messages);
+  if(!thread.compose_headers_checked){
+    const updates=messages.filter(mail=>previous.has(mail.id)).map(mail=>({id:mail.id,headers:replyHeaders(headersOf(mail.payload))}));
+    for(let i=0;i<updates.length;i+=40){
+      await run(env,`UPDATE email_messages AS m SET reply_headers=json_extract(v.value,'$.headers')
+        FROM json_each(?) v WHERE m.gmail_thread=? AND m.gmail_id=json_extract(v.value,'$.id') AND m.reply_headers IS NULL`,
+      JSON.stringify(updates.slice(i,i+40)),thread.gmail_id);
+    }
+  }
   const incoming=messages.filter(mail=>inboundGmail(mail)&&!previous.has(mail.id));
   for (const mail of incoming.slice(0,2)) {
     const headers=headersOf(mail.payload);
@@ -338,6 +364,7 @@ async function readThread(env,token,thread,syncLabels) {
     const files=attachments(mail.payload);
     const message=mailContent(mail.payload)||text(mail.snippet,800);
     const classification=classifyReply(headers.subject||'',message,headers,files.length>0);
+    const meaningful=!['Absence temporaire','Réponse automatique'].includes(classification);
     const received=new Date(Number(mail.internalDate)||Date.now()).toISOString();
     const rejected=['Refus','Désinscription','Adresse invalide'].includes(classification);
     const statuses={'Catalogue reçu':'Catalogue reçu','Devis reçu':'Devis reçu','Refus':'Non intéressé',
@@ -351,12 +378,17 @@ async function readThread(env,token,thread,syncLabels) {
         mail.id,metadata),
     ]:[];
     await env.DB.batch([
-      q(env,'INSERT OR IGNORE INTO email_messages VALUES (?,?,?,?,?,?,?,?,?,?)',mail.id,thread.gmail_id,
-        text(headers.from,300),text(headers.subject,250),message,classification,received,labels.reviewed,labels.folder,labels.starred),
+      q(env,`INSERT OR IGNORE INTO email_messages(gmail_id,gmail_thread,sender,subject,body,classification,received_at,reviewed,folder,starred,reply_headers)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,mail.id,thread.gmail_id,
+        text(headers.from,300),text(headers.subject,250),message,classification,received,labels.reviewed,labels.folder,labels.starred,JSON.stringify(replyHeaders(headers))),
       ...documents,
-      q(env,'UPDATE email_threads SET replied_at=coalesce(replied_at,?),updated_at=? WHERE gmail_id=?',received,now(),thread.gmail_id),
-      q(env,"UPDATE outreach_queue SET status='cancelled',error='Réponse reçue',updated_at=? WHERE supplier_id=? AND kind IN ('follow7','follow21') AND status IN ('draft','approved')",now(),thread.supplier_id),
-      q(env,"UPDATE suppliers SET status=?,updated_at=? WHERE id=? AND status NOT IN ('Exclu','Ne plus contacter')",statuses[classification]||'Réponse reçue',now(),thread.supplier_id),
+      q(env,'UPDATE email_threads SET updated_at=? WHERE gmail_id=?',now(),thread.gmail_id),
+      ...(meaningful?[
+        q(env,'UPDATE email_threads SET replied_at=coalesce(replied_at,?) WHERE gmail_id=?',received,thread.gmail_id),
+        q(env,`UPDATE outreach_queue SET status='cancelled',error='Réponse reçue',updated_at=? WHERE kind IN ('follow7','follow21')
+          AND status IN ('draft','approved') AND parent_id IN (SELECT id FROM outreach_queue WHERE gmail_thread=? AND supplier_id=?)`,now(),thread.gmail_id,thread.supplier_id),
+        q(env,"UPDATE suppliers SET status=?,updated_at=? WHERE id=? AND status NOT IN ('Exclu','Ne plus contacter')",statuses[classification]||'Réponse reçue',now(),thread.supplier_id),
+      ]:[]),
     ]);
     if(rejected) await suppress(env,'supplier',thread.supplier_id,classification);
     if(classification==='Recommandation d’un autre fournisseur') {
@@ -374,8 +406,9 @@ async function readThread(env,token,thread,syncLabels) {
       if(failures.n>=2) await stopSending(env,'Erreurs de distribution répétées');
     }
   }
-  await run(env,'UPDATE email_threads SET checked_at=?,history_id=? WHERE gmail_id=?',now(),
+  await run(env,'UPDATE email_threads SET checked_at=?,history_id=?,compose_headers_checked=1 WHERE gmail_id=?',now(),
     incoming.length<=2?response.historyId??null:null,thread.gmail_id);
+  return incoming.length<=2;
 }
 
 async function finalize(env,item,result) {
@@ -419,16 +452,28 @@ function automaticallyQualified(env,settings,id){
     WHERE s.id=? AND s.risk<60 AND points.opportunity_score>=? AND ${automaticEligibility}`,id,automaticThreshold(settings));
 }
 
-async function dispatch(env,token,item,settings,supplier,parent,manual) {
+async function dispatch(env,token,item,settings,supplier,parent,manual,syncLabels=false) {
   const scheduled=manual?.mode==='scheduled';
   const mode=scheduled?'scheduled':manual?'manual':'automatic';
+  const followup=item.kind.startsWith('follow');
   const date=unixDayParis();
-  const {n,initial}=await row(env,`SELECT count(*) n,coalesce(sum(kind='initial'),0) initial FROM outreach_queue WHERE dispatch_day=?`,date);
+  const recipients=mailRecipients(item);
+  const addresses=allRecipients(recipients);
+  if(!recipients.to.length||addresses.length>recipientLimit){
+    if(mode==='manual')throw new AppError(400,'Saisissez un destinataire et respectez la limite de cinq adresses.');
+    return false;
+  }
+  const {n,initial}=await row(env,`SELECT coalesce(sum(recipient_count),0) n,coalesce(sum(kind='initial'),0) initial FROM outreach_queue WHERE dispatch_day=?`,date);
   if(settings.simulation) return false;
   const limits=sendLimits(settings);
-  if(n>=limits.sent||(item.kind==='initial'&&initial>=limits['first-contact'])) return false;
-  const claim=await run(env,`UPDATE outreach_queue SET status='sending',dispatch_day=?,updated_at=?,subject=?,body=?,dispatch_mode=?
-    WHERE id=? AND status=? AND updated_at=? AND (held=0 OR ?=1)`,date,now(),item.subject,item.body,mode,item.id,item.status,item.updated_at,Number(mode==='manual'));
+  if(n+addresses.length>limits.sent||(item.kind==='initial'&&initial>=limits['first-contact'])) return false;
+  if(followup){
+    const thread=parent?.gmail_thread?await row(env,'SELECT * FROM email_threads WHERE gmail_id=?',parent.gmail_thread):null;
+    if(!thread||thread.replied_at||!await followupTiming(env,item,parent,settings)||!await readThread(env,token,thread,syncLabels))return false;
+  }
+  const claim=await run(env,`UPDATE outreach_queue SET status='sending',dispatch_day=?,updated_at=?,subject=?,body=?,dispatch_mode=?,
+    recipient=?,recipients=?,recipient_count=? WHERE id=? AND status=? AND updated_at=? AND (held=0 OR ?=1)`,date,now(),item.subject,item.body,mode,
+    item.recipient,item.recipients??null,addresses.length,item.id,item.status,item.updated_at,Number(mode==='manual'));
   if(!claim.meta.changes) return false;
   const release=()=>run(env,"UPDATE outreach_queue SET status=?,dispatch_day=NULL,updated_at=?,dispatch_mode=? WHERE id=? AND status='sending'",item.status,now(),item.dispatch_mode,item.id);
   const gate=await row(env,'SELECT * FROM settings WHERE id=1');
@@ -437,6 +482,7 @@ async function dispatch(env,token,item,settings,supplier,parent,manual) {
   const temporarilyPaused=item.kind!=='test'&&(scheduled?gate.automation_paused:
     !manual&&(gate.automation_paused||gate.sending_paused||gate.mode==='manual'||gate.send_fault));
   if(temporarilyPaused)error='Envois automatiques suspendus';
+  if(followup&&!manual&&item.status==='draft'&&!gate.followup_auto){await release();return false;}
   if(manual&&(gate.send_fault||!gate.gmail_test_at))error='Effectuez le test Gmail et résolvez les incidents d’envoi';
   if(!manual&&!temporarilyPaused&&item.supplier_id&&item.status==='draft'&&gate.mode!=='automatic')error='Validation requise';
   if(item.kind==='report'&&(!gate.report_mail||item.recipient!==gmailAccount(env))) error='Rapports Gmail désactivés';
@@ -444,9 +490,9 @@ async function dispatch(env,token,item,settings,supplier,parent,manual) {
     const current=await row(env,'SELECT * FROM suppliers WHERE id=?',supplier.id);
     const reasons=JSON.parse(current.reasons);
     const compliance=await row(env,"SELECT 1 FROM compliance_checks WHERE owner_type='supplier' AND owner_id=? AND state='risk' LIMIT 1",current.id);
-    const excluded=await row(env,`SELECT value FROM suppression_list WHERE (kind='email' AND value=?) OR (kind='domain' AND value=?) OR (kind='supplier' AND value=?)`,
-      item.recipient,current.domain,current.id);
-    if(excluded||(item.kind==='initial'&&(current.status==='À vérifier'||!current.country))||BLOCKED_STATUS.includes(current.status)||!current.published||current.email!==item.recipient||!email(item.recipient)||
+    const excluded=await recipientsExcluded(env,current,addresses);
+    if(excluded||((item.kind==='initial'||followup)&&(current.status==='À vérifier'||!current.country))||BLOCKED_STATUS.includes(current.status)||!current.published||!email(current.email)||
+        (!item.compose_mode&&current.email!==item.recipient)||
         !JSON.parse(current.details).outreachBasis) error='Prospection non autorisée pour cette fiche';
     if(compliance||reasons.includes('Restrictions de revente à vérifier'))error='Contrôles de conformité ou restrictions de revente à résoudre sur la fiche fournisseur';
     if(current.risk>=60&&!error){
@@ -456,7 +502,7 @@ async function dispatch(env,token,item,settings,supplier,parent,manual) {
     }
     if(!manual&&!error&&item.kind==='initial'&&item.status==='draft'&&!await automaticallyQualified(env,gate,current.id))
       error='Qualification automatique insuffisante';
-    if (item.kind.startsWith('follow')) {
+    if (followup) {
       const thread=parent?.gmail_thread?await row(env,'SELECT replied_at FROM email_threads WHERE gmail_id=?',parent.gmail_thread):null;
       if(!thread||thread.replied_at) error='Relance interrompue';
     }
@@ -476,12 +522,17 @@ async function dispatch(env,token,item,settings,supplier,parent,manual) {
   }
   if(mode==='manual')await audit(env,manual.actor,'outreach.manual-request',item.id);
   try {
-    const response=await gmail(env,token,'/messages/send','POST',{raw:mime(item,parent,gmailAccount(env),gate.signature),
-      ...(parent?.gmail_thread?{threadId:parent.gmail_thread}:{})},async()=>{
-      const current=await row(env,`SELECT automation_paused,sending_paused,simulation,mode,send_fault,gmail_test_at,
+    const source=item.source_message?await row(env,'SELECT reply_headers FROM email_messages WHERE gmail_id=?',item.source_message):null;
+    const files=supplier?await outgoingFiles(env,item.id,true):[];
+    const reference=item.kind==='follow21'?await row(env,"SELECT id FROM outreach_queue WHERE parent_id=? AND kind='follow7' AND status='sent'",item.parent_id):parent;
+    const response=await gmail(env,token,'/messages/send','POST',{raw:mime(item,reference,gmailAccount(env),gate.signature,source,files),
+      ...(parent?.gmail_thread&&item.compose_mode!=='forward'?{threadId:parent.gmail_thread}:{})},async()=>{
+      if(supplier&&await recipientsExcluded(env,supplier,addresses))return false;
+      const current=await row(env,`SELECT automation_paused,sending_paused,simulation,mode,send_fault,gmail_test_at,followup_auto,
         EXISTS(SELECT 1 FROM gmail_connection WHERE account=?) AS connected FROM settings WHERE id=1`,gmailAccount(env));
       if(!current.connected||current.simulation||current.send_fault)return false;
       if(manual)return Boolean(current.gmail_test_at)&&(!scheduled||!current.automation_paused);
+      if(followup&&item.status==='draft'&&!current.followup_auto)return false;
       return item.kind==='test'||(!current.automation_paused&&!current.sending_paused&&current.mode!=='manual'&&Boolean(current.gmail_test_at));
     });
     if(!response){await release();return false;}
@@ -501,6 +552,13 @@ async function dispatch(env,token,item,settings,supplier,parent,manual) {
   }
 }
 
+export function recipientsExcluded(env,supplier,addresses){
+  return row(env,`SELECT 1 FROM suppression_list WHERE (kind='supplier' AND value=?) OR
+    (kind='email' AND (value=? OR value IN (SELECT value FROM json_each(?)))) OR
+    (kind='domain' AND (value=? OR value IN (SELECT value FROM json_each(?)))) LIMIT 1`,
+    supplier.id,supplier.email,JSON.stringify(addresses),supplier.domain,JSON.stringify([...addresses,supplier.email].map(address=>address.split('@')[1])));
+}
+
 export async function sendNow(env,item,manual) {
   const result=await lease(env,'gmail',120,async()=>{
     const settings=await row(env,'SELECT * FROM settings WHERE id=1');
@@ -511,9 +569,10 @@ export async function sendNow(env,item,manual) {
     const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',item.supplier_id);
     if(!supplier)throw new AppError(409,'Fiche fournisseur introuvable');
     const parent=item.parent_id?await row(env,'SELECT * FROM outreach_queue WHERE id=?',item.parent_id):null;
-    const token=await access(env);
+    const connection=await gmailConnection(env);
+    const token=await access(env,connection);
     if(!token)throw new AppError(409,'Connectez Gmail avant d’envoyer');
-    const sent=await dispatch(env,token,item,settings,supplier,parent,manual);
+    const sent=await dispatch(env,token,item,settings,supplier,parent,manual,connection.credentials.modify===true);
     if(!sent){
       const current=await row(env,'SELECT status FROM outreach_queue WHERE id=?',item.id);
       throw new AppError(409,current?.status==='uncertain'?'Résultat Gmail incertain. Vérifiez la boîte Envoyés avant toute nouvelle tentative.':
@@ -584,17 +643,17 @@ async function prepare(env,settings) {
     if(await queue(env,{supplier,content:draft(supplier,settings.signature)}))
       await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=? AND status='À contacter'",supplier.id);
   }
-  const parents=await rows(env,`SELECT o.* FROM outreach_queue o JOIN email_threads t ON t.gmail_id=o.gmail_thread
-    JOIN suppliers s ON s.id=o.supplier_id WHERE o.kind='initial' AND o.status='sent'
-    AND t.replied_at IS NULL AND s.status NOT IN ('Exclu','Ne plus contacter','Non intéressé')
-    AND o.sent_at<=? AND NOT EXISTS (SELECT 1 FROM outreach_queue f WHERE f.parent_id=o.id AND
-    f.kind=CASE WHEN o.sent_at<=? THEN 'follow21' ELSE 'follow7' END)
-    ORDER BY o.sent_at LIMIT 1`,afterDays(now(),-7),afterDays(now(),-21));
+}
+
+async function prepareFollowups(env,settings) {
+  const parents=await followupCandidates(env,settings);
   for (const parent of parents) {
     const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',parent.supplier_id);
-    const kind=parent.sent_at<=afterDays(now(),-21)?'follow21':'follow7';
-    if(kind==='follow21'){
-      await run(env,"UPDATE outreach_queue SET status='cancelled',error='Relance remplacée' WHERE parent_id=? AND kind='follow7' AND status IN ('draft','approved')",parent.id);
+    const kind=parent.first_sent_at?'follow21':'follow7';
+    if(kind==='follow21'&&parent.second_id){
+      await run(env,`UPDATE outreach_queue SET status='draft',held=1,error=NULL,dispatch_mode=NULL,approval_at=NULL,scheduled_at=?,updated_at=?
+        WHERE id=? AND status='cancelled' AND error='Deuxième relance à recréer après le premier envoi'`,now(),now(),parent.second_id);
+      continue;
     }
     const content={...draft(supplier,settings.signature,kind),subject:parent.subject};
     await queue(env,{supplier,kind,parent,content,recipient:parent.recipient});
@@ -606,13 +665,15 @@ function dueMessages(env,settings,at){
     FROM outreach_queue o JOIN suppliers s ON s.id=o.supplier_id
     LEFT JOIN supplier_opportunity_scores points ON points.id=s.id
     WHERE o.held=0 AND o.dispatch_mode IS NOT 'scheduled' AND o.scheduled_at<=? AND (o.status='approved' OR (?='automatic' AND o.status='draft'
-      AND (o.kind IN ('follow7','follow21') OR (o.kind='initial' AND points.opportunity_score>=? AND ${automaticEligibility}))))
+      AND ((?=1 AND o.kind IN ('follow7','follow21')) OR (o.kind='initial' AND points.opportunity_score>=? AND ${automaticEligibility}))))
     AND (o.kind<>'initial' OR s.status<>'À vérifier') AND s.published=1
-    AND s.status NOT IN ('Non intéressé','Exclu','Ne plus contacter') AND s.email=o.recipient
+    AND s.status NOT IN ('Non intéressé','Exclu','Ne plus contacter') AND (s.email=o.recipient OR o.compose_mode IS NOT NULL)
     AND json_extract(s.details,'$.outreachBasis')<>'' AND s.risk<60
     AND NOT EXISTS (SELECT 1 FROM suppression_list x WHERE (x.kind='supplier' AND x.value=s.id)
       OR (x.kind='email' AND x.value=s.email) OR (x.kind='domain' AND x.value=s.domain))
-    ORDER BY (o.kind='reply') DESC,o.scheduled_at,o.id LIMIT 20`,at,settings.mode,automaticThreshold(settings));
+    AND (o.kind NOT IN ('follow7','follow21') OR EXISTS (SELECT 1 FROM outreach_queue initial JOIN email_threads t ON t.gmail_id=initial.gmail_thread
+      WHERE initial.id=o.parent_id AND t.replied_at IS NULL))
+    ORDER BY (o.kind='reply') DESC,o.scheduled_at,o.id LIMIT 20`,at,settings.mode,settings.followup_auto,automaticThreshold(settings));
 }
 
 // Reuse the Gmail dispatch filter. Never reserve a slot or mutate the queue for a forecast.
@@ -626,8 +687,9 @@ export async function estimateContact(env,item,settings){
   const waiting=await dueMessages(env,settings,current.toISOString());
   const target=waiting.find(m=>m.id===item.id);
   if(!target)return {reason:'Créneau indisponible · vérifier la file et les exclusions'};
-  const usage=await row(env,"SELECT count(*) n,count(*) FILTER(WHERE kind='initial') contacts FROM outreach_queue WHERE dispatch_day=?",unixDayParis());
-  const full=usage.n>=settings.max_mail||usage.contacts>=settings.max_new;
+  const costs=new Map(waiting.map(message=>[message.id,allRecipients(mailRecipients(message)).length]));
+  const usage=await row(env,"SELECT coalesce(sum(recipient_count),0) n,count(*) FILTER(WHERE kind='initial') contacts FROM outreach_queue WHERE dispatch_day=?",unixDayParis());
+  const full=usage.n+costs.get(item.id)>settings.max_mail||usage.contacts>=settings.max_new;
   if(!full&&item.status==='draft'&&current-Date.parse(item.created_at)<15000&&sendingWindow(target.country,target.zone,current))
     return {immediate:true};
   const paris=new Intl.DateTimeFormat('fr-FR',{timeZone:'Europe/Paris',day:'2-digit',month:'2-digit'});
@@ -652,11 +714,11 @@ export async function estimateContact(env,item,settings){
       day=nextDay;usage.n=0;usage.contacts=0;
     }
     if(usage.n>=settings.max_mail)continue;
-    const index=waiting.findIndex(m=>(m.kind!=='initial'||usage.contacts<settings.max_new)&&available(m,at));
+    const index=waiting.findIndex(m=>usage.n+costs.get(m.id)<=settings.max_mail&&(m.kind!=='initial'||usage.contacts<settings.max_new)&&available(m,at));
     if(index<0)continue;
     const [next]=waiting.splice(index,1);
     if(next.id===item.id)return {at:at.toISOString(),full};
-    usage.n++;
+    usage.n+=costs.get(next.id);
     if(next.kind==='initial')usage.contacts++;
   }
   return {reason:'Créneau à confirmer · vérifier le fuseau horaire et la file'};
@@ -683,6 +745,7 @@ export async function gmailCycle(env,{manual=false,slot}={}) {
         if(uncertain) await reconcile(env,token,uncertain);
         const threads=await rows(env,`SELECT * FROM email_threads ORDER BY coalesce(checked_at,''),updated_at DESC LIMIT 3`);
         for(const thread of threads) await readThread(env,token,thread,connection.credentials.modify===true);
+        if(!settings.automation_paused)await prepareFollowups(env,settings);
         await run(env,'UPDATE settings SET gmail_checked_at=? WHERE id=1',now());
         detail='Conversations Maison Muezza consultées.';
         const allowed=!manual&&!uncertain&&!settings.automation_paused&&!settings.simulation&&settings.gmail_test_at&&!settings.send_fault;
@@ -691,7 +754,7 @@ export async function gmailCycle(env,{manual=false,slot}={}) {
         if(scheduled){
           const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',scheduled.supplier_id);
           const parent=scheduled.parent_id?await row(env,'SELECT * FROM outreach_queue WHERE id=?',scheduled.parent_id):null;
-          if(supplier&&await dispatch(env,token,scheduled,settings,supplier,parent,{mode:'scheduled'}))detail+=' Un message programmé a été envoyé.';
+          if(supplier&&await dispatch(env,token,scheduled,settings,supplier,parent,{mode:'scheduled'},connection.credentials.modify===true))detail+=' Un message programmé a été envoyé.';
         }else if(allowed&&!settings.sending_paused&&settings.mode!=='manual') {
           const candidates=await dueMessages(env,settings,now());
           const report=await row(env,"SELECT * FROM outreach_queue WHERE kind='report' AND status='draft' ORDER BY created_at LIMIT 1");
@@ -703,11 +766,8 @@ export async function gmailCycle(env,{manual=false,slot}={}) {
             const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',item.supplier_id);
             if(!sendingWindow(supplier.country,JSON.parse(supplier.details).timezone)) continue;
             const parent=item.parent_id?await row(env,'SELECT * FROM outreach_queue WHERE id=?',item.parent_id):null;
-            if (parent?.gmail_thread) {
-              const thread=await row(env,'SELECT * FROM email_threads WHERE gmail_id=?',parent.gmail_thread);
-              if(thread && item.kind.startsWith('follow')) await readThread(env,token,thread,connection.credentials.modify===true);
-            }
-            if(await dispatch(env,token,item,settings,supplier,parent)) detail+=' Un message envoyé.';
+            if(item.kind.startsWith('follow')&&!await followupTiming(env,item,parent,settings))continue;
+            if(await dispatch(env,token,item,settings,supplier,parent,undefined,connection.credentials.modify===true))detail+=' Un message envoyé.';
             break;
           }
         }

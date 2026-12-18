@@ -68,6 +68,7 @@ export async function device(env,action,sub){
 function alert(event){
   const route=event.route;
   if(route==='/messagerie?vue=inbox')return 'Nouvelle réponse fournisseur';
+  if(route==='/messagerie?vue=followups')return 'Fournisseur à relancer';
   if(route==='/messagerie?vue=sent')return 'E-mail fournisseur envoyé';
   if(route==='/messagerie?vue=incidents'&&event.title==='Envoi programmé à vérifier')return event.title;
   if(event.title.startsWith('À valider'))return 'Un brouillon attend votre validation';
