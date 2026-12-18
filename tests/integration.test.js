@@ -41,7 +41,8 @@ function environment() {
 async function request(env,path,method='GET',body,cookie='',origin=BASE){
   const res=await app.fetch(new Request(BASE+'/api'+path,{method,headers:{'Content-Type':'application/json',Origin:origin,Cookie:cookie},
     body:body===undefined?undefined:JSON.stringify(body)}),env,{waitUntil(){}});
-  return {status:res.status,data:await res.json(),cookie:res.headers.get('set-cookie')?.split(';')[0]};
+  const setCookie=res.headers.get('set-cookie');
+  return {status:res.status,data:await res.json(),cookie:setCookie?.split(';')[0],setCookie};
 }
 async function login(env,role='admin'){
   const response=await request(env,'/login','POST',{role,key:role==='admin'?env.ADMIN_KEY:env.MANAGER_KEY});
@@ -87,6 +88,84 @@ test('CRM authentifié, accès inter-instance, CSRF, doublons, brouillons et exc
   assert.equal((await request(env,'/sourcing/run','POST',{},admin)).status,409);
   assert.equal((await request(env,'/logout','POST',{},manager)).status,200);
   assert.equal((await request(env,'/dashboard','GET',undefined,manager)).status,401);
+});
+
+test('sessions temporaires et persistantes, révocation par espace et retour Admin',async()=>{
+  const env=environment();
+  const session=await request(env,'/login','POST',{role:'admin',key:env.ADMIN_KEY,remember:true});
+  const second=await request(env,'/login','POST',{role:'admin',key:env.ADMIN_KEY});
+  const manager=await login(env,'manager');
+  assert.match(session.setCookie,/HttpOnly; SameSite=Lax; Max-Age=2592000/);
+  assert.doesNotMatch(second.setCookie,/Max-Age/);
+  const opened=await request(env,'/session/access','GET',undefined,session.cookie);
+  const [current,other]=opened.data.sessions;
+  assert.deepEqual([current.current,current.persistent,other.current,other.persistent],[1,1,0,0]);
+  assert.equal(Date.parse(current.expires_at)-Date.parse(current.created_at),30*86400000);
+  assert.equal(Date.parse(other.expires_at)-Date.parse(other.created_at),8*3600000);
+  const revoke=(cookie,body)=>request(env,'/session/revoke','POST',body,cookie);
+  await revoke(manager,{action:'session',id:other.id});
+  assert.equal((await request(env,'/session','GET',undefined,second.cookie)).data.role,'admin');
+  assert.equal((await revoke(session.cookie,{action:'session',id:other.id})).data.signedOut,false);
+  assert.equal((await request(env,'/session','GET',undefined,second.cookie)).data.role,null);
+  await request(env,'/session/gestion','POST',{},session.cookie);
+  assert.equal((await request(env,'/session/access','GET',undefined,session.cookie)).status,403);
+  assert.equal((await request(env,'/session/admin','POST',{},session.cookie)).status,200);
+  const replacement=await login(env);
+  assert.equal((await revoke(session.cookie,{action:'all',key:env.MANAGER_KEY})).status,401);
+  assert.equal((await revoke(session.cookie,{action:'all',key:env.ADMIN_KEY})).data.signedOut,true);
+  assert.equal((await request(env,'/session','GET',undefined,replacement)).data.role,null);
+  assert.equal((await request(env,'/session','GET',undefined,manager)).data.role,'manager');
+  const origin='https://crm.example.com';
+  const response=await app.fetch(new Request(origin+'/api/login',{method:'POST',
+    headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({role:'admin',key:env.ADMIN_KEY})}),
+  {...env,APP_ORIGIN:origin},{waitUntil(){}});
+  assert.match(response.headers.get('set-cookie'),/^__Host-muezza=.*; Path=\/; HttpOnly; SameSite=Lax; Secure$/);
+});
+
+test('demandes de passkey à usage unique, confirmation de la clé et vérification de l’espace',async()=>{
+  const env=environment(),admin=await login(env),otherAdmin=await login(env),manager=await login(env,'manager');
+  const loginOptions='/passkeys/login/options',register='/passkeys/register/options',verify='/passkeys/register/verify';
+  assert.equal((await request({...env,APP_ORIGIN:'http://example.test'},loginOptions,'POST',{},'','http://example.test')).status,409);
+  assert.equal((await request(env,loginOptions,'POST',{},'','https://outside.example.com')).status,403);
+  assert.equal((await request(env,register,'POST',{name:'Appareil',key:env.ADMIN_KEY})).status,401);
+  assert.equal((await request(env,register,'POST',{name:'Appareil',key:env.ADMIN_KEY},manager)).status,401);
+  const {status,data}=await request(env,register,'POST',{name:'Appareil',key:env.ADMIN_KEY},admin);
+  assert.equal(status,200);
+  assert.equal(data.options.rp.id,'localhost');
+  assert.equal(data.options.authenticatorSelection.userVerification,'required');
+  assert.equal(data.options.authenticatorSelection.residentKey,'required');
+  const response={id:'fixture',type:'public-key',response:{}};
+  assert.equal((await request(env,verify,'POST',{id:data.id,response},otherAdmin)).status,409);
+  assert.equal((await request(env,verify,'POST',{id:data.id,response},admin)).status,400);
+  assert.equal((await request(env,verify,'POST',{id:data.id,response},admin)).status,409);
+  const challenge=(await request(env,loginOptions,'POST',{})).data;
+  assert.equal(challenge.options.userVerification,'required');
+  const authenticate=()=>request(env,'/passkeys/login/verify','POST',{id:challenge.id,response});
+  assert.equal((await authenticate()).status,401);
+  assert.match((await authenticate()).data.error,/expirée/);
+  assert.deepEqual((await request(env,'/session/access','GET',undefined,admin)).data.passkeys,[]);
+});
+
+test('les migrations P3 conservent les sessions, l’historique et les abonnements existants',()=>{
+  const sqlite=new DatabaseSync(':memory:');
+  const folder=new URL('../migrations/',import.meta.url);
+  const migrations=readdirSync(folder).filter(file=>file.endsWith('.sql')).sort();
+  const apply=file=>sqlite.exec(readFileSync(new URL(file,folder),'utf8'));
+  migrations.filter(file=>file<'0018').forEach(apply);
+  sqlite.exec(`INSERT INTO sessions VALUES ('session-fixture','manager','2099-01-01');
+    INSERT INTO notifications(title,route) VALUES ('Réponse reçue','/messagerie?vue=inbox');
+    INSERT INTO push_devices VALUES ('device-fixture','encrypted-fixture',1,'2026-06-08');`);
+  migrations.filter(file=>file>='0018').forEach(apply);
+  const result=sql=>({...sqlite.prepare(sql).get()});
+  assert.deepEqual(result('SELECT id,actor,expires_at,owner_role,persistent FROM sessions'),
+    {id:'session-fixture',actor:'manager',expires_at:'2099-01-01',owner_role:null,persistent:0});
+  assert.deepEqual(result('SELECT id,title,route,kind FROM notifications'),
+    {id:1,title:'Réponse reçue',route:'/messagerie?vue=inbox',kind:'reply'});
+  assert.deepEqual(result('SELECT id,encrypted_subscription,cursor,role FROM push_devices'),
+    {id:'device-fixture',encrypted_subscription:'encrypted-fixture',cursor:1,role:null});
+  assert.deepEqual(result('PRAGMA integrity_check'),{integrity_check:'ok'});
+  assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(),[]);
+  sqlite.close();
 });
 
 test('source autorisée, découverte, provenance, journal, repli et plafond',async t=>{
@@ -307,7 +386,7 @@ test('Gestion lit, valide et répond dans le fil Gmail sans accès Admin',async 
   assert.equal(history.data.messages.filter(message=>message.direction==='out').length,2);
   assert.equal(history.data.messages.filter(message=>message.direction==='in').length,1);
   const {events}=(await get('/notifications')).data;
-  assert.equal(events.filter(e=>e.route.endsWith('inbox')).length,1);
+  assert.equal(events.filter(e=>e.route.includes('vue=inbox')).length,1);
   assert.match(events[0].title,/envoyé/);
   assert.match(events[1].title,/À valider/);
 });
@@ -342,7 +421,7 @@ test('Relances à J+3 et J+7 ouvrés du dernier envoi, préférences indépendan
   const [first]=await box();
   assert.equal(first.kind,'follow7');assert.equal(first.business_wait,3);assert.equal(first.followups_sent,0);
   assert.equal(sends,0);
-  assert.equal((await row(env,"SELECT count(*) n FROM notifications WHERE route='/messagerie?vue=followups'")).n,1);
+  assert.equal((await row(env,"SELECT count(*) n FROM notifications WHERE kind='followup'")).n,1);
   const later=new Date(Date.UTC(2026,5,11,10)).toISOString();
   const manage=(item,action,scheduled_at)=>request(env,'/messages/followup','PATCH',
     {id:item.id,version:item.updated_at,action,scheduled_at},manager);
@@ -362,13 +441,44 @@ test('Relances à J+3 et J+7 ouvrés du dernier envoi, préférences indépendan
   await gmailCycle(env);
   const [second]=await box();
   assert.equal(second.kind,'follow21');assert.equal(second.business_wait,7);assert.equal(second.followups_sent,1);
-  assert.equal((await row(env,"SELECT count(*) n FROM notifications WHERE route='/messagerie?vue=followups'")).n,1);
+  assert.equal((await row(env,"SELECT count(*) n FROM notifications WHERE kind='followup'")).n,1);
   version='human';messages.push({id:'quote',payload:{headers:[{name:'From',value:sample.email},{name:'Subject',value:'Devis pour votre demande'}]}});
   const result=await request(env,'/messages/draft','PATCH',{id:second.id,version:second.updated_at,action:'send-now',authorized:true},admin);
   assert.equal(result.status,409);
   assert.equal(sends,1);
   assert.equal((await row(env,'SELECT status FROM outreach_queue WHERE id=?',second.id)).status,'cancelled');
   assert.equal((await box()).length,0);
+});
+
+test('la structure HTML est chargée à la demande depuis le fil CRM associé',async t=>{
+  const env=environment(),cookie=await login(env,'manager');
+  const {data:{id}}=await request(env,'/suppliers','POST',sample,cookie);
+  await run(env,'INSERT INTO email_threads(gmail_id,supplier_id,updated_at) VALUES (?,?,?)','crm-html',id,now());
+  await run(env,`INSERT INTO email_messages(gmail_id,gmail_thread,sender,subject,body,classification,received_at)
+    VALUES ('html-fixture','crm-html',?,'Catalogue','Texte intact','Catalogue reçu',?)`,sample.email,now());
+  const original=()=>request(env,'/messages/original?id=html-fixture','GET',undefined,cookie);
+  assert.equal((await original()).status,409);
+  await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)','mailbox@example.com',await seal(env,{refresh:'fixture'}),now());
+  let thread='crm-html',size=50,hasHtml=true;
+  const html='<table><tr><td>Coffret test</td></tr></table>';
+  const fetch=t.mock.method(globalThis,'fetch',async target=>{
+    if(target.endsWith('/token'))return Response.json({access_token:'fixture'});
+    assert.ok(target.includes('/messages/html-fixture?'));
+    return Response.json({id:'html-fixture',threadId:thread,payload:{parts:[
+      {mimeType:'text/html',filename:'pièce.html',body:{data:btoa('Pièce à ignorer')}},
+      ...(hasHtml?[{mimeType:'text/html',body:{size,data:btoa(html)}}]:[]),
+    ]}});
+  });
+  assert.equal((await request(env,'/messages/original?id=email-personnel','GET',undefined,cookie)).status,404);
+  assert.equal(fetch.mock.callCount(),0);
+  assert.equal((await original()).data.html,html);
+  assert.equal((await row(env,"SELECT body FROM email_messages WHERE gmail_id='html-fixture'")).body,'Texte intact');
+  thread='unrelated';
+  assert.equal((await original()).status,409);
+  thread='crm-html';size=250001;
+  assert.equal((await original()).status,413);
+  hasHtml=false;
+  assert.equal((await original()).data.html,null);
 });
 
 test('Gestion télécharge et importe les pièces du fil CRM, sans accès aux autres messages',async t=>{
@@ -733,16 +843,27 @@ test('Web Push authentifié, test chiffré, suivi des adresses et expiration',as
   });
   assert.equal((await push('subscribe',subscription)).data.active,true);
   assert.equal(calls,1);
+  const admin=await login(env);
+  assert.deepEqual((await request(env,'/push','POST',{action:'status',subscription},admin)).data,{active:false,otherRole:true});
   const {data:{id}}=await request(env,'/suppliers','POST',{name:'Contact',country:'FR',status:'À vérifier',details:{contactSearch:'pending'}},cookie);
   assert.equal((await row(env,'SELECT count(*) n FROM notifications')).n,0);
   for(let i=0;i<2;i++)await run(env,"UPDATE suppliers SET details=json_set(details,'$.contactSearch','missing') WHERE id=?",id);
   assert.equal((await row(env,'SELECT count(*) n FROM notifications')).n,1);
   await deliver(env);await deliver(env);
   assert.equal(calls,2);
-  await run(env,"INSERT INTO notifications(title,route) VALUES('Réponse reçue','/messagerie?vue=inbox')");
+  await run(env,"INSERT INTO notifications(title,route,kind) VALUES('Réponse reçue','/messagerie?vue=inbox','reply')");
+  await request(env,'/notifications','POST',{action:'preferences',enabled:{reply:false}},cookie);
+  await deliver(env);
+  assert.equal(calls,2);
+  await request(env,'/notifications','POST',{action:'preferences',enabled:{reply:true}},cookie);
+  await run(env,"INSERT INTO notifications(title,route,kind) VALUES('Réponse suivante','/messagerie?vue=inbox','reply')");
   status=503;
   await deliver(env);
+  assert.equal((await push('status',subscription)).data.lastStatus,'503');
   status=410;
+  await deliver(env);
+  assert.equal(calls,3);
+  await run(env,'UPDATE push_devices SET retry_at=NULL');
   await deliver(env);
   assert.equal(calls,4);
   assert.equal((await push('status',subscription)).data.active,false);
@@ -751,6 +872,37 @@ test('Web Push authentifié, test chiffré, suivi des adresses et expiration',as
   const rejected=await push('subscribe',subscription);
   assert.equal(rejected.status,502);
   assert.match(rejected.data.error,/HTTP 403/);
+});
+
+test('Le centre conserve les lectures et préférences par espace, avec catégories et navigation',async()=>{
+  const env=environment(),manager=await login(env,'manager'),admin=await login(env);
+  const {data:{id}}=await request(env,'/suppliers','POST',sample,manager);
+  await run(env,"INSERT INTO email_threads(gmail_id,supplier_id,updated_at) VALUES ('notify-thread',?,?)",id,now());
+  const add=kind=>run(env,`INSERT INTO email_messages(gmail_id,gmail_thread,sender,subject,body,classification,received_at)
+    VALUES (?,'notify-thread','contact@example.com','Objet','Contenu',?,?)`,kind,kind,now());
+  await add('Catalogue reçu');await add('Devis reçu');
+  const get=async(cookie,view='unread')=>(await request(env,'/notifications?view='+view,'GET',undefined,cookie)).data;
+  const {events,unread,latest}=await get(manager);
+  assert.equal(unread,2);
+  assert.deepEqual(events.map(e=>e.kind),['quote','catalogue']);
+  assert.match(events[0].route,new RegExp('supplier='+id+'$'));
+  const update=(body,cookie=manager)=>request(env,'/notifications','POST',body,cookie);
+  await update({action:'read',id:events[0].id});
+  assert.equal((await get(manager)).unread,1);
+  assert.equal((await get(admin)).unread,2);
+  await update({action:'preferences',enabled:{catalogue:false}});
+  assert.equal((await get(manager)).unread,0);
+  assert.equal((await get(manager,'all')).events.length,2);
+  assert.deepEqual(await get(manager,'summary'),{unread:0,latest:null});
+  await add('Réponse à analyser manuellement');
+  await update({action:'read-through',id:latest},admin);
+  assert.equal((await get(admin)).unread,1);
+  assert.equal((await update({action:'preferences',enabled:{unknown:true}})).status,400);
+  await run(env,'UPDATE suppliers SET risk=65 WHERE id=?',id);
+  await run(env,'UPDATE suppliers SET risk=67 WHERE id=?',id);
+  const risks=(await get(admin)).events.filter(event=>event.kind==='risk');
+  assert.equal(risks.length,1);
+  assert.equal(risks[0].route,'/fournisseurs/'+id+'?section=verification');
 });
 
 test('La suspension de la prospection conserve la file et le cron relève encore Gmail',async t=>{

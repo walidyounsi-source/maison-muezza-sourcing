@@ -213,6 +213,36 @@ function attachments(payload) {
   return files;
 }
 
+function htmlPart(part,depth=0){
+  if(!part||part.filename||depth>12)return null;
+  if(part.mimeType==='text/html')return part.body;
+  for(const child of part.parts??[]){
+    const match=htmlPart(child,depth+1);
+    if(match)return match;
+  }
+  return null;
+}
+
+export async function originalMessage(env,id){
+  const saved=await row(env,`SELECT m.gmail_id,m.gmail_thread FROM email_messages m
+    JOIN email_threads t ON t.gmail_id=m.gmail_thread WHERE m.gmail_id=? AND t.supplier_id IS NOT NULL`,id);
+  if(!saved)throw new AppError(404,'Message introuvable.');
+  const token=await access(env);
+  if(!token)throw new AppError(409,'Gmail déconnecté');
+  const path='/messages/'+encodeURIComponent(id);
+  const mail=await gmail(env,token,path+'?format=full&fields=id,threadId,payload');
+  if(mail.id!==id||saved.gmail_thread!==mail.threadId)throw new AppError(409,'Le message ne correspond plus au fil Gmail.');
+  const part=htmlPart(mail.payload);
+  if(!part)return {html:null};
+  if(part.size>250000)throw new AppError(413,'Le rendu HTML dépasse 250 Ko. Utilisez la version texte.');
+  const {data}=part.attachmentId?await gmail(env,token,path+'/attachments/'+encodeURIComponent(part.attachmentId)):part;
+  if(!data)return {html:null};
+  if(data.length>333336)throw new AppError(413,'Le rendu HTML dépasse 250 Ko. Utilisez la version texte.');
+  const html=decode(data);
+  if(html.length>250000)throw new AppError(413,'Le rendu HTML dépasse 250 Ko. Utilisez la version texte.');
+  return {html};
+}
+
 export async function downloadFile(env,id) {
   const file=await row(env,`SELECT f.*,d.name,m.gmail_thread FROM gmail_files f
     JOIN documents d ON d.id=f.document_id JOIN email_messages m ON m.gmail_id=f.message_id

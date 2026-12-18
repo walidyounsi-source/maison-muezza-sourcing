@@ -15,3 +15,4 @@ Ne jamais fusionner, pousser vers une branche déclenchant un déploiement ou d�
 
 - Utiliser D1 local et des réponses de référence pour Gmail et Web Push. Garder les données, jetons et archives de production hors du dépôt et des journaux.
 - Pour tout changement de messagerie, tester les exclusions, les quotas, la suspension, les versions de brouillon et les tentatives concurrentes. Vérifier séparément le navigateur simulé et la livraison sur appareil réel.
+- Pour l’accès, utiliser une origine WebAuthn stable et tester la révocation des sessions. Avec le push et les passkeys, distinguer la simulation Chromium des essais Safari sur iPhone. Conserver les clés VAPID existantes lors d’une reprise.

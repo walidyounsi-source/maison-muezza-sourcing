@@ -254,7 +254,7 @@ function Verification({data,isAdmin,refresh}:{data:Data;isAdmin:boolean;refresh:
   </Section>;
 }
 
-export function SupplierDetail({id,isDemo,isAdmin,navigate}:{id:string;isDemo:boolean;isAdmin:boolean;navigate:(p:string)=>void}){
+export function SupplierDetail({id,isDemo,isAdmin,initialSection,navigate}:{id:string;isDemo:boolean;isAdmin:boolean;initialSection:string|null;navigate:(p:string)=>void}){
   const [fast,setFast]=useState(false);
   const result=useData('/suppliers/'+id,!isDemo,fast?3000:30000);
   useEffect(()=>{
@@ -263,7 +263,7 @@ export function SupplierDetail({id,isDemo,isAdmin,navigate}:{id:string;isDemo:bo
     return ()=>clearTimeout(timeout);
   },[fast]);
   const a=useAction();
-  const [edit,setEdit]=useState(false),[tab,setTab]=useState('Informations');
+  const [edit,setEdit]=useState(false),[tab,setTab]=useState(initialSection==='verification'?'Vérification':'Informations');
   const example=demoSuppliers.find(s=>s.id===id);
   const data=isDemo&&example?{supplier:{...example,details:{},reasons:['Exemple de qualification']},sources:[],check:[],docs:[],exchanges:[],replies:[]}:result.data;
   if(!data)return result.error?<Feedback error={result.error}/>:isDemo?<Empty>Fournisseur indisponible.</Empty>:<Loading/>;

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CirclePause, Mail, RefreshCw } from 'lucide-react';
 import { api, Badge, CATEGORIES, type Data, deliveryReady, Empty, Filter, Feedback, Field, Form, formatDate, Loading, Modal, Options, PageHead, Section, Select, STATUS, statusTone, useAction, useData } from './ui';
 import {BudgetStatus,demoQuota,QuotaCards} from './quotas';
+import {MailPreview} from './mail-preview';
 
 const statuses:Record<string,string>={draft:'Brouillon',approved:'Validé',sent:'Envoyé',cancelled:'Annulé',uncertain:'À vérifier',sending:'En cours'};
 const tabs:Record<string,string>={inbox:'Boîte de réception',drafts:'Brouillons',followups:'Fournisseurs à relancer',scheduled:'Programmés',sent:'Envoyés',archive:'Archivés',starred:'Favoris',trash:'Corbeille',incidents:'Incidents',internal:'Internes'};
@@ -48,7 +49,7 @@ function ThreadHistory({thread}:{thread:string}){
     <div className="stack thread-history" tabIndex={0} aria-label="Messages de la conversation">
       {history.data?.messages.map((message:Data)=><details key={message.direction+message.id} className="record">
         <summary>{message.direction==='in'?'Reçu de ':'Envoyé à '}{message.address} · {formatDate(message.date,true)} · {message.subject||'Sans objet'}</summary>
-        <p className="message-body">{message.body}</p>
+        <MailPreview body={message.body} id={message.direction==='in'?message.id:undefined}/>
       </details>)}
     </div>
     {(offset>0||history.data?.more)&&<div className="page-actions">
@@ -256,7 +257,9 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
           {inbound&&<label className="checkbox"><input type="checkbox" checked={selected.includes(m.gmail_id)}
             disabled={a.busy||selected.length>=8&&!selected.includes(m.gmail_id)} onChange={event=>setSelected(items=>
               event.target.checked?[...items,m.gmail_id]:items.filter(id=>id!==m.gmail_id))}/>Sélectionner {m.subject||'ce message'}</label>}
-          {drafting?<p className="message-body draft-preview">{m.body}</p>:<details className="record"><summary>Lire le message</summary><p className="message-body">{m.body}</p></details>}
+          {drafting?<p className="message-body draft-preview">{m.body}</p>:<details className="record"><summary>Lire le message</summary>
+            <MailPreview body={m.body} id={inbound&&!isDemo?m.gmail_id:undefined}/>
+          </details>}
           {drafting&&m.dispatch_mode==='scheduled'&&m.status==='approved'&&<small>Programmé le {formatDate(m.scheduled_at,true)} (Paris)</small>}
           {m.gmail_id&&data.files?.filter((file:Data)=>file.message_id===m.gmail_id).map((file:Data)=>
             <GmailFile key={file.id} file={file} refresh={r.refresh}/>)}

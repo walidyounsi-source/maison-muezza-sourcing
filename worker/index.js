@@ -1,8 +1,10 @@
 import {deliver,device} from './push.js';
+import {notificationCenter,updateNotifications} from './notifications.js';
+import {listAccess,passkeyAction,relyingParty,revokeAccess} from './passkeys.js';
 import {conversation,mailbox,delivery} from './mailbox.js';
 import {AppError,audit,q,readBody,row,rows,run,supplierScores,supplierAssessmentJoins} from './db.js';
 import {BLOCKED_STATUS,CHECKS,draft,email,list,MARKET,now,text,url,uuid} from './domain.js';
-import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailAccount,gmailConfigured,gmailCycle,gmailStatus,organizeMessages,queue,recipientsExcluded,reviewMessage,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
+import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailAccount,gmailConfigured,gmailCycle,gmailStatus,organizeMessages,originalMessage,queue,recipientsExcluded,reviewMessage,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
 import {allRecipients,attachmentLimit,changeOutgoingFile,draftVersion,mailRecipients,originalFiles,outgoingFiles,recipientLimit,recipientsFromForm,replyRecipients} from './mail-compose.js';
 import {manageFollowup} from './followups.js';
 import {overview,reports,nextSearch} from './overview.js';
@@ -336,12 +338,14 @@ async function api(env,request,path,params,actor,ctx) {
     if(b.authorized!==true) throw new AppError(400,'Confirmer l’envoi à l’adresse de test configurée');
     return testMail(env,actor.role);
   }
-  if(path==='/push'&&post)return device(env,b.action,b.subscription);
-  if(path==='/notifications'&&get) return {events:await rows(env,'SELECT * FROM notifications ORDER BY id DESC LIMIT 50')};
+  if(path==='/push'&&post)return device(env,b.action,b.subscription,actor.role);
+  if(path==='/notifications'&&get)return notificationCenter(env,actor,params);
+  if(path==='/notifications'&&post)return updateNotifications(env,actor,b);
   if(path==='/gmail/sync'&&post) return gmailCycle(env,{manual:true});
   if(path==='/gmail/status'&&get) return gmailStatus(env);
   if(path==='/messages'&&get&&params.has('box')) return mailbox(env,params);
   if(path==='/messages/conversation'&&get) return conversation(env,params);
+  if(path==='/messages/original'&&get) return originalMessage(env,validId(params.get('id')));
   if(path==='/messages/followup'&&method==='PATCH')return manageFollowup(env,b,actor);
   if(path==='/messages/attachment'&&post){
     const item=await row(env,'SELECT * FROM outreach_queue WHERE id=? AND supplier_id IS NOT NULL',validId(b.id));
@@ -621,10 +625,21 @@ export default {
       if(path==='/login'&&request.method==='POST') {
         return json({ok:true},200,{'Set-Cookie':await signIn(env,request,await readBody(request,4096))});
       }
+      if(request.method==='POST'&&['/passkeys/login/options','/passkeys/login/verify'].includes(path)){
+        const result=await passkeyAction(env,request,path,null,await readBody(request,32768));
+        return result.cookie?json({ok:true},200,{'Set-Cookie':result.cookie}):json(result);
+      }
       const actor=await session(env,request);
       if(path==='/session'&&request.method==='GET') return json({role:actor?.role??null,canReturn:!!actor?.canReturn,
-        configured:Boolean(env.SESSION_SECRET&&(env.ADMIN_KEY||env.MANAGER_KEY))});
+        passkeys:Boolean(relyingParty(env)),configured:Boolean(env.SESSION_SECRET&&(env.ADMIN_KEY||env.MANAGER_KEY))});
       if(!actor) throw new AppError(401,'Connexion requise');
+      if(path==='/session/access'&&request.method==='GET')return json(await listAccess(env,actor));
+      if(path==='/session/revoke'&&request.method==='POST'){
+        const result=await revokeAccess(env,request,actor,await readBody(request,4096));
+        return json(result,200,result.signedOut?{'Set-Cookie':sessionCookie(request,'',0)}:{});
+      }
+      if(request.method==='POST'&&['/passkeys/register/options','/passkeys/register/verify'].includes(path))
+        return json(await passkeyAction(env,request,path,actor,await readBody(request,32768)));
       if(path==='/gmail/file'&&request.method==='POST'){
         const {id}=await readBody(request,1024);
         return await downloadFile(env,validId(id));
@@ -672,7 +687,7 @@ export default {
       await env.DB.batch([
         q(env,"DELETE FROM notifications WHERE created_at<?",new Date(date.getTime()-30*86400000).toISOString()),
         q(env,'DELETE FROM oauth_states WHERE expires_at<?',now()),
-        q(env,"DELETE FROM quota_usage WHERE unit LIKE 'login:%' AND day<?",date.toISOString().slice(0,10)),
+        q(env,"DELETE FROM quota_usage WHERE (unit LIKE 'login:%' OR unit LIKE 'passkey:%') AND day<?",date.toISOString().slice(0,10)),
       ]);
     } else if((event.cron===GMAIL_CRON&&due(date,settings.gmail_minutes,1))||extraGmail) await gmailCycle(env,{slot:'gmail:'+date.toISOString().slice(0,16)});
     await deliver(env);

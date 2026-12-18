@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ArrowDownToLine, ArrowUpRight, ChevronRight, CircleAlert, LoaderCircle, Search, X } from 'lucide-react';
 
 export type Data = Record<string, any>;
@@ -85,13 +85,39 @@ export function PageHead({title,subtitle,actions}:{title:string;subtitle:string;
   return <div className="page-head"><div><h1>{title}</h1><p>{subtitle}</p></div>{actions&&<div className="page-actions">{actions}</div>}</div>;
 }
 export function Modal({title,close,children}:{title:string;close:()=>void;children:ReactNode}){
+  const dialog=useRef<HTMLElement>(null);
+  const onClose=useRef(close);
+  useEffect(()=>{onClose.current=close;},[close]);
   useEffect(()=>{
-    const onKey=(event:KeyboardEvent)=>{if(event.key==='Escape')close();};
+    const element=dialog.current;
+    if(!element)return;
+    const opener=document.activeElement;
+    const overflow=document.body.style.overflow;
+    document.body.style.overflow='hidden';
+    element.focus();
+    const onKey=(event:KeyboardEvent)=>{
+      if(Array.from(document.querySelectorAll('[aria-modal="true"]')).at(-1)!==element)return;
+      if(event.key==='Escape'){event.preventDefault();onClose.current();return;}
+      if(event.key!=='Tab')return;
+      const controls=Array.from(element.querySelectorAll<HTMLElement>(
+        'a[href],button,input,textarea,select,summary,[tabindex]',
+      )).filter(control=>control.tabIndex>=0&&!control.matches(':disabled')&&control.getClientRects().length);
+      const first=controls[0],last=controls.at(-1),active=document.activeElement;
+      if(!first){event.preventDefault();return;}
+      if(active===element||!element.contains(active)||(event.shiftKey?active===first:active===last)){
+        event.preventDefault();
+        (event.shiftKey?last:first)?.focus();
+      }
+    };
     document.addEventListener('keydown',onKey);
-    return ()=>document.removeEventListener('keydown',onKey);
-  },[close]);
+    return ()=>{
+      document.body.style.overflow=overflow;
+      document.removeEventListener('keydown',onKey);
+      if(opener instanceof HTMLElement&&opener.isConnected)opener.focus();
+    };
+  },[]);
   return <div className="modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget)close();}}>
-    <section className="modal" aria-modal="true" role="dialog" aria-label={title}>
+    <section ref={dialog} className="modal" aria-modal="true" role="dialog" aria-label={title} tabIndex={-1}>
       <div className="panel-head"><h2>{title}</h2><button className="icon-btn" onClick={close} aria-label="Fermer"><X size={20}/></button></div>
       <div className="modal-body">{children}</div>
     </section>
@@ -101,8 +127,8 @@ export function Form({children,onSubmit,busy,label='Enregistrer'}:{children:Reac
   const submit=(event:FormEvent<HTMLFormElement>)=>{event.preventDefault();onSubmit(new FormData(event.currentTarget));};
   return <form className="form" onSubmit={submit}>{children}<div className="form-actions"><button className="btn primary" disabled={busy}>{label}</button></div></form>;
 }
-export function Field({label,name,value,placeholder,type='text',required=false,min,max,step}:{label:string;name:string;value?:string|number;placeholder?:string;type?:string;required?:boolean;min?:number;max?:number;step?:number|string}){
-  return <label className="field">{label}<input name={name} defaultValue={value} placeholder={placeholder} type={type} required={required} min={min} max={max} step={step}/></label>;
+export function Field({label,name,value,placeholder,type='text',required=false,min,max,step,maxLength,autoComplete}:{label:string;name:string;value?:string|number;placeholder?:string;type?:string;required?:boolean;min?:number;max?:number;step?:number|string;maxLength?:number;autoComplete?:string}){
+  return <label className="field">{label}<input name={name} defaultValue={value} placeholder={placeholder} type={type} required={required} min={min} max={max} step={step} maxLength={maxLength} autoComplete={autoComplete}/></label>;
 }
 export function Area({label,name,value,placeholder}:{label:string;name:string;value?:string;placeholder?:string}){
   return <label className="field">{label}<textarea name={name} defaultValue={value} placeholder={placeholder} rows={3}/></label>;

@@ -6,7 +6,7 @@ const requiredMigrations=[
   '0001_initial.sql','0002_delivery.sql','0003_discovery.sql','0004_sessions.sql',
   '0005_notifications.sql','0006_files.sql','0007_tracking.sql','0008_workflow.sql','0009_push.sql',
   '0010_operations.sql','0011_opportunity_score.sql','0012_mailbox_folders.sql','0013_explicit_schedules.sql','0014_mail_composition.sql',
-  '0015_followup_workflow.sql','0016_lot_discovery.sql','0017_supplier_assessments.sql',
+  '0015_followup_workflow.sql','0016_lot_discovery.sql','0017_supplier_assessments.sql','0018_notification_preferences.sql','0019_passkeys_and_sessions.sql',
 ];
 
 export async function systemInformation(env,settings) {

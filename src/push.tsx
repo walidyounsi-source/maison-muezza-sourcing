@@ -1,5 +1,5 @@
 import {useEffect,useState} from 'react';
-import {api,Feedback,useAction} from './ui';
+import {api,Feedback,formatDate,useAction} from './ui';
 
 function register(action:string,subscription?:PushSubscription){
   return api('/push','POST',{action,subscription:subscription?.toJSON()});
@@ -15,6 +15,7 @@ async function activeWorker(){
 export function PushSettings(){
   const [active,setActive]=useState(false),[key,setKey]=useState(''),[error,setError]=useState('');
   const [workerReady,setWorkerReady]=useState(false),[permission,setPermission]=useState<NotificationPermission|null>(null);
+  const [delivery,setDelivery]=useState<{otherRole?:boolean;lastStatus?:string;lastAt?:string;retryAt?:string}>({});
   const a=useAction();
   const ios=/iPhone|iPad|iPod/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1;
   const install=ios&&!matchMedia('(display-mode: standalone)').matches&&!(navigator as Navigator&{standalone?:boolean}).standalone;
@@ -26,7 +27,7 @@ export function PushSettings(){
       const reg=await activeWorker();
       setWorkerReady(true);
       const sub=await reg.pushManager.getSubscription();
-      if(sub)setActive((await register('status',sub)).active);
+      if(sub){const status=await register('status',sub);setActive(status.active);setDelivery(status);}
       setKey((await register('key')).key);
     })().catch(cause=>setError(cause.message));
   },[supported]);
@@ -43,12 +44,14 @@ export function PushSettings(){
       throw new Error('Abonnement expiré. Touchez « Activer et tester » pour en créer un nouveau.');
     }
     setActive(true);
+    setDelivery(await register('status',sub));
     setError('');
   }
   async function disable(){
     const sub=await (await activeWorker()).pushManager.getSubscription();
     if(sub){await register('remove',sub);await sub.unsubscribe();}
     setActive(false);
+    setDelivery({});
   }
   return <section className="contact-box stack">
     <strong>Notifications sur cet appareil {active?'· activées':''}</strong>
@@ -60,7 +63,10 @@ export function PushSettings(){
         <p>Service worker {workerReady?'actif':'en attente'}</p>
         <p>Clé publique VAPID {key?'disponible':'indisponible'}</p>
         <p>Abonnement serveur {active?'enregistré':'absent'}</p>
+        {delivery.lastAt&&<p>Dernière réponse du service push le {formatDate(delivery.lastAt,true)} · {delivery.lastStatus==='network'?'Erreur de connexion':'HTTP '+delivery.lastStatus}</p>}
+        {delivery.retryAt&&<p>Nouvelle tentative à partir du {formatDate(delivery.retryAt,true)}</p>}
       </details>
+      {delivery.otherRole&&<p>Cet appareil reçoit les alertes d’un autre espace. L’activation le rattache à l’espace ouvert.</p>}
       <div className="page-actions">
         <button className="btn primary" disabled={!key||a.busy} onClick={()=>void a.act(enable,'Le service Web Push a accepté le test. Vérifiez le centre de notifications.')}>{active?'Envoyer une notification de test':'Activer et tester'}</button>
         {active&&<button className="btn" disabled={a.busy} onClick={()=>void a.act(disable,'Notifications désactivées.')}>Désactiver</button>}

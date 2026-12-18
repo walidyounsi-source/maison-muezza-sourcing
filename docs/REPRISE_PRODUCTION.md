@@ -12,6 +12,12 @@ Le Worker Cloudflare `00f7eea8-b73e-46f3-8f69-c27b0a1e7dc4` correspond au déplo
 4. Tester les connecteurs autorisés, les 429 et les créneaux répétés, les plafonds et la qualification, puis les pièces jointes Gmail, les envois mis en attente et le push. Contrôler l’interface sur ordinateur et mobile. Mesurer par invocation le CPU Workers et les requêtes D1. Valider que chacun des cinq déclencheurs prévus peut être conservé dans le budget du compte.
 5. Pour la production, après validation explicite, contrôler la facturation, préparer le retour arrière, geler les envois, appliquer les migrations compatibles et déployer la révision Git validée. Vérifier l’interface et les journaux avec les envois suspendus avant de reprendre progressivement.
 
+## Accès et notifications P3
+
+- Appliquer les migrations 0018 et 0019. Garder la clé de chiffrement et les clés VAPID existantes. Pour rattacher un abonnement antérieur, ouvrir la cloche puis **Préférences** depuis la PWA de l’appareil, dans l’espace choisi. Consulter **Diagnostic Web Push** et tester la livraison, y compris PWA fermée. Sur iPhone, installer d’abord la PWA depuis Safari sur l’écran d’accueil et autoriser ses notifications, sur iOS 16.4 ou plus récent.
+- Configurer `APP_ORIGIN` avec l’origine HTTPS exacte de l’application, sans chemin ni barre oblique finale. Chaque passkey est liée au nom d’hôte de son environnement. Conserver les clés Admin et Gestion en gestionnaire de secrets pour la récupération. En cas de perte d’un appareil, se connecter avec la clé, retirer sa passkey et révoquer ses sessions. La déconnexion de tous les appareils révoque également les anciennes sessions dont l’espace d’origine reste indéterminé.
+- Vérifier sur l’instance isolée la création et la connexion avec une passkey sur le véritable iPhone, ainsi que la révocation et la récupération avec la clé. Après un retour à une version antérieure dépourvue de WebAuthn, utiliser la clé d’accès pour ouvrir une session.
+
 ## Lier GitHub et Cloudflare
 
 - GitHub reçoit le code et les migrations. Cloudflare reçoit les builds d’un **commit propre, revu et poussé**. Utiliser un checkout propre, `npm ci`, les tests et le build reproductible. Éviter les modifications de code dans le tableau de bord Cloudflare.

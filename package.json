@@ -17,6 +17,9 @@
   },
   "dependencies": {
     "@block65/webcrypto-web-push": "^2.0.0",
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.1",
+    "dompurify": "^3.5.1",
     "lucide-react": "^0.577.0",
     "papaparse": "^5.5.3",
     "pdfjs-dist": "^6.5.438",

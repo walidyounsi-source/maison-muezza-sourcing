@@ -2,6 +2,7 @@ import {buildPushPayload} from '@block65/webcrypto-web-push';
 import {AppError,lease,reserve,row,rows,run} from './db.js';
 import {email,now} from './domain.js';
 import {b64,open,seal,sha64,unb64} from './security.js';
+import {notificationKinds,notificationPreferences} from './notifications.js';
 
 async function identity(env){
   const read=()=>row(env,'SELECT * FROM push_identity WHERE id=1');
@@ -35,15 +36,21 @@ async function send(env,subscription,payload){
   return result.status;
 }
 
-export async function device(env,action,sub){
+export async function device(env,action,sub,role){
   if(action==='key')return {key:(await identity(env)).public_key};
   if(!valid(sub))throw new AppError(400,'Abonnement push non reconnu.');
   const id=await sha64(sub.endpoint);
   if(action==='remove'){
-    await run(env,'DELETE FROM push_devices WHERE id=?',id);
+    await run(env,'DELETE FROM push_devices WHERE id=? AND (role=? OR role IS NULL)',id,role);
     return {active:false};
   }
-  if(action==='status')return {active:Boolean(await row(env,'SELECT 1 FROM push_devices WHERE id=?',id))};
+  if(action==='status'){
+    // Associate pre-P3 subscriptions when the browser presents their endpoint.
+    await run(env,'UPDATE push_devices SET role=? WHERE id=? AND role IS NULL',role,id);
+    const stored=await row(env,'SELECT role,last_status,last_at,retry_at FROM push_devices WHERE id=?',id);
+    return stored?.role===role?{active:true,lastStatus:stored.last_status,lastAt:stored.last_at,retryAt:stored.retry_at}:
+      {active:false,otherRole:Boolean(stored)};
+  }
   if(action!=='subscribe')throw new AppError(400,'Action inconnue');
   if(!await reserve(env,'push-test',30))throw new AppError(429,'Limite de tests atteinte.');
   const {cursor}=await row(env,'SELECT coalesce(max(id),0) cursor FROM notifications');
@@ -59,49 +66,48 @@ export async function device(env,action,sub){
     return {active:false,expired:true};
   }
   if(status<200||status>=300)throw new AppError(502,`Le service Web Push a refusé le test (HTTP ${status}).`);
-  await run(env,`INSERT INTO push_devices VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-    encrypted_subscription=excluded.encrypted_subscription,registered_at=excluded.registered_at`,id,await seal(env,sub),cursor,now());
+  await run(env,`INSERT INTO push_devices(id,encrypted_subscription,cursor,registered_at,role,last_status,last_at)
+    VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+    cursor=CASE WHEN push_devices.role=excluded.role THEN push_devices.cursor ELSE excluded.cursor END,
+    encrypted_subscription=excluded.encrypted_subscription,registered_at=excluded.registered_at,role=excluded.role,
+    last_status=excluded.last_status,last_at=excluded.last_at,retry_at=NULL,failures=0`,id,await seal(env,sub),cursor,now(),role,String(status),now());
   return {active:true};
 }
 
-// No subject, address, supplier name or message content on the lock screen.
-function alert(event){
-  const route=event.route;
-  if(route==='/messagerie?vue=inbox')return 'Nouvelle réponse fournisseur';
-  if(route==='/messagerie?vue=followups')return 'Fournisseur à relancer';
-  if(route==='/messagerie?vue=sent')return 'E-mail fournisseur envoyé';
-  if(route==='/messagerie?vue=incidents'&&event.title==='Envoi programmé à vérifier')return event.title;
-  if(event.title.startsWith('À valider'))return 'Un brouillon attend votre validation';
-  if(event.title.startsWith('E-mail introuvable'))return 'Adresse introuvable · fiche à compléter';
-  if(route.includes('section=gmail'))return 'Vérifiez la connexion Gmail';
-  if(route==='/sourcing'&&event.title.startsWith('Recherche ·')&&/Résultats [1-9]/.test(event.title))return 'Nouvelles pistes fournisseurs';
-}
-
 export async function deliver(env){
-  const devices=await rows(env,'SELECT * FROM push_devices WHERE cursor<(SELECT max(id) FROM notifications) ORDER BY cursor LIMIT 5');
-  if(!devices.length)return;
+  const pending=`FROM push_devices WHERE role IS NOT NULL AND coalesce(retry_at,'')<=?
+    AND cursor<(SELECT max(id) FROM notifications)`;
+  if(!await row(env,'SELECT 1 '+pending+' LIMIT 1',now()))return;
   await lease(env,'push',180,async()=>{
+    const devices=await rows(env,'SELECT * '+pending+' ORDER BY cursor LIMIT 5',now());
+    const enabled=new Map();
     for(const d of devices){
-      const current=await row(env,'SELECT cursor FROM push_devices WHERE id=?',d.id);
-      if(!current||current.cursor!==d.cursor)continue;
+      if(!enabled.has(d.role))enabled.set(d.role,new Set((await notificationPreferences(env,d.role)).filter(p=>p.enabled).map(p=>p.kind)));
       const events=await rows(env,'SELECT * FROM notifications WHERE id>? ORDER BY id LIMIT 50',d.cursor);
-      let cursor=d.cursor,sent=0;
+      let cursor=d.cursor,sent=0,status=null,failed=false;
       try{
         for(const e of events){
-          const body=alert(e);
+          // Keep the lock screen free of addresses, subjects and supplier names.
+          const body=enabled.get(d.role).has(e.kind)?notificationKinds[e.kind]?.[1]:null;
           if(body){
             if(sent++>=4)break;
-            const status=await send(env,await open(env,d.encrypted_subscription),{body,route:e.route,tag:'mz-'+e.id});
+            if(!await row(env,'SELECT 1 FROM push_devices WHERE id=? AND role=?',d.id,d.role))break;
+            status=await send(env,await open(env,d.encrypted_subscription),{body,route:e.route,tag:'mz-'+e.id});
             if([404,410].includes(status)){
-              await run(env,'DELETE FROM push_devices WHERE id=?',d.id);
+              await run(env,'DELETE FROM push_devices WHERE id=? AND role=?',d.id,d.role);
               break;
             }
-            if(status<200||status>=300)break;
+            if(status<200||status>=300){failed=true;break;}
           }
           cursor=e.id;
         }
-      }catch{console.warn('Notification à réessayer');}
-      if(cursor>d.cursor)await run(env,'UPDATE push_devices SET cursor=? WHERE id=? AND cursor=?',cursor,d.id,d.cursor);
+      }catch{status='network';failed=true;}
+      if(status!==null){
+        const failures=failed?d.failures+1:0;
+        const retry=failed?new Date(Date.now()+Math.min(360,5*2**Math.min(d.failures,7))*60000).toISOString():null;
+        await run(env,`UPDATE push_devices SET cursor=?,last_status=?,last_at=?,failures=?,retry_at=?
+          WHERE id=? AND role=? AND cursor=?`,cursor,String(status),now(),failures,retry,d.id,d.role,d.cursor);
+      }else if(cursor>d.cursor)await run(env,'UPDATE push_devices SET cursor=? WHERE id=? AND role=? AND cursor=?',cursor,d.id,d.role,d.cursor);
     }
   });
 }
