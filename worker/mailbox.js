@@ -44,13 +44,16 @@ export async function mailbox(env,params){
   const query=text(params.get('q'),150);
   const supplier=text(params.get('supplier'),80);
   const offset=Math.max(0,parseInt(params.get('offset'))||0);
-  const supplierFields='s.name AS supplier,s.email AS supplier_email,s.score AS supplier_score,s.confidence AS supplier_confidence,s.risk AS supplier_risk,s.reasons AS supplier_reasons,s.updated_at AS supplier_version';
+  const supplierFields=`s.name AS supplier,s.email AS supplier_email,p.opportunity_score AS supplier_score,a.confidence AS supplier_confidence,
+    a.risk AS supplier_risk,a.critical AS supplier_critical,s.reasons AS supplier_reasons,a.version AS supplier_version,
+    (SELECT json_group_array(note) FROM supplier_verification_evidence v WHERE v.supplier_id=s.id AND v.state IN ('concern','critical')) AS supplier_alerts`;
+  const assessments='LEFT JOIN supplier_assessments a ON a.id=s.id LEFT JOIN supplier_opportunity_scores p ON p.id=s.id';
   const followupFields=box==='followups'?`,CASE WHEN o.kind='follow7' THEN (SELECT sent_at FROM outreach_queue WHERE id=o.parent_id)
     ELSE (SELECT sent_at FROM outreach_queue WHERE parent_id=o.parent_id AND kind='follow7' AND status='sent') END AS last_contact`:'';
   const source=received?
-    `m.*,s.id AS supplier_id,${supplierFields} FROM email_messages m JOIN email_threads t ON m.gmail_thread=t.gmail_id JOIN suppliers s ON t.supplier_id=s.id`:
+    `m.*,s.id AS supplier_id,${supplierFields} FROM email_messages m JOIN email_threads t ON m.gmail_thread=t.gmail_id JOIN suppliers s ON t.supplier_id=s.id ${assessments}`:
     `o.*,${supplierFields}${followupFields},coalesce(o.gmail_thread,(SELECT parent.gmail_thread FROM outreach_queue parent WHERE parent.id=o.parent_id)) AS conversation
-      FROM outreach_queue o LEFT JOIN suppliers s ON s.id=o.supplier_id`;
+      FROM outreach_queue o LEFT JOIN suppliers s ON s.id=o.supplier_id ${assessments}`;
   const fields=received?"m.sender||' '||m.subject||' '||m.body":"o.recipient||' '||o.subject||' '||o.body";
   const direction=params.get('direction')==='asc'?'ASC':'DESC';
   const dateField=received?'m.received_at':box==='sent'?'o.sent_at':['scheduled','followups'].includes(box)?'o.scheduled_at':'o.created_at';
@@ -65,7 +68,7 @@ export async function mailbox(env,params){
     AND (?='' OR s.status=?) AND (?='' OR s.category=?)
     AND (?='' OR ${dateField}>=?) AND (?='' OR ${dateField}<date(?,'+1 day')) ${filesOnly} ${readFilter}
     ORDER BY ${order} LIMIT 26 OFFSET ?`,supplier,supplier,query,...properties,...Array(2).fill(date('from')),...Array(2).fill(date('to')),offset);
-  const list=items.slice(0,25).map(item=>({...item,supplier_reasons:JSON.parse(item.supplier_reasons??'[]'),
+  const list=items.slice(0,25).map(item=>({...item,supplier_reasons:[...JSON.parse(item.supplier_alerts??'[]'),...JSON.parse(item.supplier_reasons??'[]')],
     ...(box==='followups'?{business_wait:businessDaysSince(item.last_contact),followups_sent:item.kind==='follow21'?1:0}:{})}));
   const files=received&&list.length?await rows(env,`SELECT f.message_id,f.size,d.id,d.name,d.state FROM gmail_files f
     JOIN documents d ON d.id=f.document_id WHERE f.message_id IN (${list.map(()=>'?').join(',')})`,...list.map(m=>m.gmail_id)):[];

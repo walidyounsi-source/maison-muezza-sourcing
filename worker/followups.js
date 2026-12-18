@@ -35,7 +35,8 @@ function businessCutoff(days,today=new Date()){
   return [2,1].map(hour=>new Date(+tomorrow-hour*3600000)).find(at=>unixDayParis(at)===localDay).toISOString();
 }
 
-export const followupAllowed=`s.published=1 AND s.risk<60 AND s.country<>'' AND s.email<>'' AND s.email=o.recipient
+export const followupAllowed=`s.published=1 AND s.country<>'' AND s.email<>'' AND s.email=o.recipient
+  AND EXISTS (SELECT 1 FROM supplier_assessments rating WHERE rating.id=s.id AND rating.risk<60)
   AND s.status NOT IN ('Exclu','Ne plus contacter','Non intéressé','À vérifier')
   AND coalesce(json_extract(s.details,'$.outreachBasis'),'')<>''
   AND NOT EXISTS (SELECT 1 FROM json_each(s.reasons) WHERE value='Restrictions de revente à vérifier')

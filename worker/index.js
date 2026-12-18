@@ -1,7 +1,7 @@
 import {deliver,device} from './push.js';
 import {conversation,mailbox,delivery} from './mailbox.js';
-import {AppError,audit,q,readBody,row,rows,run} from './db.js';
-import {BLOCKED_STATUS,CHECKS,draft,email,list,MARKET,makeQueries,now,text,url,uuid} from './domain.js';
+import {AppError,audit,q,readBody,row,rows,run,supplierScores,supplierAssessmentJoins} from './db.js';
+import {BLOCKED_STATUS,CHECKS,draft,email,list,MARKET,now,text,url,uuid} from './domain.js';
 import {estimateContact,firstContact,downloadFile,completeOAuth,disconnect,gmailAccount,gmailConfigured,gmailCycle,gmailStatus,organizeMessages,queue,recipientsExcluded,reviewMessage,sendNow,signedBody,startOAuth,suppress,testMail} from './gmail.js';
 import {allRecipients,attachmentLimit,changeOutgoingFile,draftVersion,mailRecipients,originalFiles,outgoingFiles,recipientLimit,recipientsFromForm,replyRecipients} from './mail-compose.js';
 import {manageFollowup} from './followups.js';
@@ -9,7 +9,9 @@ import {overview,reports,nextSearch} from './overview.js';
 import {systemInformation} from './system.js';
 import {due,EXTRA_CRON,GMAIL_CRON,quotas,SOURCE_CRON,TIERS} from './operations.js';
 import {b64,sameOrigin,session,sessionCookie,sha64,signIn} from './security.js';
-import {approvedSource,saveSupplier,search} from './sourcing.js';
+import {approvedSource,saveSupplier,search,sourcingQueries,storeLead,verifyFrenchRegistry} from './sourcing.js';
+import {lotLabels} from './lots.js';
+import {evidenceFor,saveManualVerification,verificationCriteria} from './verification.js';
 import {parseSupplier} from './db.js';
 
 const headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
@@ -17,7 +19,7 @@ const headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':
 const json=(value,status=200,extra={})=>new Response(JSON.stringify(value),{status,headers:{...headers,...extra}});
 const brandRows=env=>rows(env,'SELECT * FROM brands ORDER BY priority,name LIMIT 150');
 const findSupplier=async(env,id)=>{
-  const result=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
+  const result=await row(env,`SELECT s.*,${supplierScores} FROM suppliers s ${supplierAssessmentJoins} WHERE s.id=?`,id);
   if(!result) throw new AppError(404,'Fournisseur introuvable');
   return parseSupplier(result);
 };
@@ -121,6 +123,7 @@ async function supplierRoute(env,id,method,b,actor,ctx) {
     const gate=await delivery(env);
     const initial=await row(env,"SELECT id,status,held,recipient,sent_at,created_at,error FROM outreach_queue WHERE supplier_id=? AND kind='initial'",id);
     return {supplier,delivery:gate,initial,estimate:await estimateContact(env,initial,gate),opportunityScore:await row(env,'SELECT * FROM supplier_opportunity_scores WHERE id=?',id),
+      verifications:await evidenceFor(env,id),verificationCriteria,registryAvailable:env.ENABLE_FR_REGISTRY==='1'&&supplier.country==='FR'&&/^\d{9}(?:\d{5})?$/.test(supplier.registry),
       sources:await rows(env,'SELECT * FROM supplier_sources WHERE supplier_id=? ORDER BY checked_at DESC LIMIT 40',id),
       check:await rows(env,"SELECT * FROM compliance_checks WHERE owner_type='supplier' AND owner_id=?",id),
       docs:await rows(env,'SELECT * FROM documents WHERE supplier_id=? ORDER BY created_at DESC LIMIT 30',id),
@@ -153,13 +156,14 @@ async function api(env,request,path,params,actor,ctx) {
   const post=method==='POST';
 
   if(path==='/dashboard'&&get) return overview(env);
-  if(path==='/suppliers'&&get) return (await rows(env,`SELECT * FROM suppliers
+  if(path==='/suppliers'&&get) return (await rows(env,`SELECT s.*,${supplierScores} FROM suppliers s ${supplierAssessmentJoins}
     WHERE (?='' OR lower(name||' '||legal_name||' '||brands||' '||domain||' '||email) LIKE '%'||lower(?)||'%')
     AND (?='' OR status=?) AND (?='' OR country=?) AND (?='' OR category=?)
     AND (?='' OR lower(brands) LIKE '%'||lower(?)||'%')
+    AND (?=0 OR a.auto_verified=0)
     ORDER BY favorite DESC,created_at DESC LIMIT 100 OFFSET ?`,
       ...['q','status','country','category','brand'].flatMap(k=>Array(2).fill(text(params.get(k),180))),
-      Math.min(10000,Math.max(0,Number.parseInt(params.get('offset'))||0)))).map(parseSupplier);
+      Number(params.get('review')==='1'),Math.min(10000,Math.max(0,Number.parseInt(params.get('offset'))||0)))).map(parseSupplier);
   if(path==='/suppliers'&&post) {
     validateContact(b);
     const result=await saveSupplier(env,b,await brandRows(env));
@@ -188,11 +192,17 @@ async function api(env,request,path,params,actor,ctx) {
     return {imported,duplicates,rejected};
   }
   if(path==='/suppliers/export'&&get){
-    return rows(env,`SELECT name,legal_name,website,country,category,email,registry,brands,status,score,confidence,risk,
-      json_extract(details,'$.city') AS city,json_extract(details,'$.phone') AS phone,updated_at FROM suppliers
+    return rows(env,`SELECT name,legal_name,website,country,category,email,registry,brands,status,p.opportunity_score AS score,a.confidence,a.risk,a.level AS reliability,
+      json_extract(details,'$.city') AS city,json_extract(details,'$.phone') AS phone,updated_at FROM suppliers s ${supplierAssessmentJoins}
       ORDER BY name LIMIT 5000`);
   }
   if(/^\/suppliers\/[^/]+$/.test(path)) return supplierRoute(env,path.split('/').at(-1),method,b,actor,ctx);
+  if(/^\/suppliers\/[^/]+\/verification$/.test(path)&&post){
+    const supplier=await findSupplier(env,path.split('/')[2]);
+    if(b.action==='registry')return verifyFrenchRegistry(env,supplier,actor);
+    if(b.action==='record')return saveManualVerification(env,supplier,b,actor);
+    throw new AppError(400,'Action de vérification inconnue');
+  }
 
   if(path==='/brands'&&get) return brandRows(env);
   if(path==='/brands/products'&&get) return rows(env,`SELECT p.*,b.id AS tracked FROM products p
@@ -236,7 +246,17 @@ async function api(env,request,path,params,actor,ctx) {
       queries:await rows(env,'SELECT * FROM search_queries ORDER BY attempted_at DESC LIMIT 30'),
       runs:await rows(env,"SELECT * FROM agent_runs WHERE kind IN ('Manuel','Planifié') ORDER BY started_at DESC LIMIT 30"),
       registry:env.ENABLE_FR_REGISTRY==='1',
-      planned:makeQueries(await brandRows(env),list(settings.countries),settings.focus).sort((a,b)=>a.rank-b.rank).slice(0,36)};
+      planned:sourcingQueries(await brandRows(env),list(settings.countries),settings.focus).sort((a,b)=>a.rank-b.rank).slice(0,48)};
+  }
+  if(path==='/sourcing/lots'&&get){
+    const type=text(params.get('type'),30),query=text(params.get('q'),100);
+    if(type&&!Object.hasOwn(lotLabels,type))throw new AppError(400,'Type de lot inconnu');
+    const items=await rows(env,`SELECT r.*,s.name AS supplier,feed.name AS source_name,feed.url AS source_url FROM search_results r
+      LEFT JOIN suppliers s ON s.id=r.supplier_id LEFT JOIN search_strategies feed ON feed.id=r.lot_source_id
+      WHERE r.lot_observed_at IS NOT NULL AND (?='' OR EXISTS (SELECT 1 FROM json_each(r.lot_kinds) WHERE value=?))
+      AND instr(lower(r.url||' '||coalesce(r.lot_evidence,'')||' '||coalesce(s.name,'')),lower(?))>0
+      ORDER BY r.lot_observed_at DESC,r.id LIMIT 26 OFFSET ?`,type,type,query,Math.max(0,Number.parseInt(params.get('offset'))||0));
+    return {types:lotLabels,items:items.slice(0,25).map(item=>({...item,lot_kinds:JSON.parse(item.lot_kinds)})),more:items.length>25};
   }
   if(path==='/sourcing/run'&&post) {
     const job=search(env,{manual:true,actor:actor.role});
@@ -270,8 +290,7 @@ async function api(env,request,path,params,actor,ctx) {
     if(!target||!title) throw new AppError(400,'Intitulé et URL HTTPS requis');
     const supplier=validId(b.supplier_id);
     if(supplier) await findSupplier(env,supplier);
-    await run(env,`INSERT INTO search_results(id,url,title,excerpt,supplier_id,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(url) DO NOTHING`,
-      uuid(),target,title,text(b.excerpt,500),supplier||null,now());
+    await storeLead(env,{url:target,title,excerpt:text(b.excerpt,500),supplier:supplier||null,source:null,query:null,checked:now()});
     return {ok:true};
   }
   if(path==='/sourcing/lead'&&method==='PATCH') {
@@ -430,6 +449,7 @@ async function api(env,request,path,params,actor,ctx) {
         const addresses=allRecipients(recipients);
         if(!recipient||addresses.length>recipientLimit)throw new AppError(400,'Saisissez un destinataire et respectez la limite de cinq adresses.');
         const supplier=await findSupplier(env,item.supplier_id);
+        if(supplier.critical)throw new AppError(409,'Envoi bloqué par un risque critique documenté sur la fiche fournisseur.');
         if(!item.compose_mode&&recipient!==supplier.email)throw new AppError(409,'Le premier destinataire doit correspondre à la fiche fournisseur.');
         if(item.compose_mode==='forward'||recipient!==supplier.email||addresses.length>1){
           admin(actor);
@@ -535,11 +555,12 @@ async function api(env,request,path,params,actor,ctx) {
       ORDER BY s.score DESC,q.unit_price ASC LIMIT 15`);
   }
   if(path==='/opportunities'&&get){
-    const all=await rows(env,`SELECT o.*,s.name AS supplier,s.risk,
+    const all=await rows(env,`SELECT o.*,s.name AS supplier,a.risk,
       (SELECT count(*) FROM compliance_checks c WHERE c.owner_type='opportunity' AND c.owner_id=o.id AND c.state='verified') AS verified,
       (SELECT count(*) FROM compliance_checks c WHERE c.owner_type='opportunity' AND c.owner_id=o.id AND c.state='risk') AS issues,
       (SELECT count(*) FROM compliance_checks c WHERE c.owner_type='supplier' AND c.owner_id=s.id AND c.state='risk') AS supplier_issues
-      FROM opportunities o JOIN suppliers s ON s.id=o.supplier_id ORDER BY o.confirmed DESC,o.updated_at DESC LIMIT 100`);
+      FROM opportunities o JOIN suppliers s ON s.id=o.supplier_id JOIN supplier_assessments a ON a.id=s.id
+      ORDER BY o.confirmed DESC,o.updated_at DESC LIMIT 100`);
     return all.map(o=>({...o,facts:JSON.parse(o.facts),
       purchaseReady:Boolean(o.confirmed&&o.verified===CHECKS.length&&!o.issues&&!o.supplier_issues&&o.risk<60)}));
   }

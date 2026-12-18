@@ -52,6 +52,14 @@ const sample={name:'Entreprise test',legal_name:'Entreprise test SARL',country:'
   website:'https://supplier.example.com',email:'contact@supplier.example.com',published:true,brands:'Nuxe',
   details:{contactEvidence:'https://supplier.example.com/contact',outreachBasis:'Activité pertinente et règles vérifiées',products:'Coffrets Nuxe'}};
 
+async function documentedSupplier(env,id){
+  for(const [criterion,binding] of [['registry','registry_subject'],['contact','contact_subject']]){
+    await run(env,`INSERT INTO supplier_verifications SELECT id,?,'manual','verified','https://official.example.com',
+      'Pièce justificative de test',date('now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),1,${binding}
+      FROM supplier_verification_subjects WHERE id=?`,criterion,id);
+  }
+}
+
 test('CRM authentifié, accès inter-instance, CSRF, doublons, brouillons et exclusion',async()=>{
   const env=environment();
   const admin=await login(env);
@@ -112,6 +120,92 @@ test('source autorisée, découverte, provenance, journal, repli et plafond',asy
   await app.scheduled({cron:'30 18 * * *',scheduledTime},env);
   await app.scheduled({cron:'30 18 * * *',scheduledTime},env);
   assert.equal((await row(env,'SELECT count(*) n FROM reports')).n,2);
+});
+
+test('Sourcing de lots précis sur un flux autorisé, avec provenance et signaux de revente',async t=>{
+  const env={...environment(),SOURCE_HOSTS:'offers.example.com'},cookie=await login(env);
+  const source=(await request(env,'/sourcing/source','POST',{name:'Flux test',country:'FR',kind:'directory',
+    url:'https://offers.example.com/flux?muezza_search=1',permission:'Accès de référence autorisé'},cookie)).data;
+  assert.ok(source.id);
+  await run(env,'UPDATE search_strategies SET attempts=1 WHERE id=?',source.id);
+  t.mock.method(globalThis,'fetch',async target=>{
+    const url=new URL(target);
+    assert.equal(url.host,'offers.example.com');
+    if(url.pathname==='/robots.txt')return new Response('User-agent: *\nAllow: /');
+    assert.equal(url.searchParams.get('q'),'lots cosmétiques hors catalogue');
+    assert.equal(url.searchParams.get('muezza_search'),null);
+    assert.equal(url.searchParams.get('language'),'fr');
+    return Response.json({suppliers:[{name:'Grossiste test',website:'https://stock.example.com/',country:'FR',
+      lots:[{name:'Miniatures hors catalogue',url:'/miniatures',description:'Mention sur l’emballage. Ne peut être vendu.'},
+        {name:'Lots mixtes de fins de série',url:'/mixte',description:'Surstocks issus de changements de packaging.'}]}]});
+  });
+  assert.equal((await search(env,{slot:'lots-test'})).state,'Terminé');
+  const list=async filter=>(await request(env,'/sourcing/lots?'+filter,'GET',undefined,cookie)).data;
+  const {items:[mini]}=await list('type=travel');
+  assert.equal(mini.resale_signal,'restriction');
+  assert.ok(mini.lot_kinds.includes('off_catalog'));
+  assert.equal(mini.source_name,'Flux test');
+  assert.equal(mini.url,'https://stock.example.com/miniatures');
+  assert.ok(mini.lot_observed_at);
+  assert.equal((await row(env,'SELECT status FROM suppliers WHERE id=?',mini.supplier_id)).status,'À vérifier');
+  assert.equal((await row(env,'SELECT count(*) n FROM opportunities')).n,0);
+  assert.ok((await list('type=mixed')).items[0].lot_kinds.includes('packaging'));
+  await request(env,'/sourcing/lead','POST',{url:'https://example.com/piste',title:'Formats voyage',excerpt:'Miniatures annoncées revendables'},cookie);
+  const {items:[manual]}=await list('q=revendables&type=travel');
+  assert.equal(manual.resale_signal,'review');
+});
+
+test('Le registre, les avis datés et le risque critique pilotent la qualification sans altérer la pertinence',async t=>{
+  const env={...environment(),ENABLE_FR_REGISTRY:'1'},admin=await login(env),manager=await login(env,'manager');
+  const {data:{id}}=await request(env,'/suppliers','POST',{...sample,registry:'123456789'},admin);
+  const path='/suppliers/'+id,verifyPath=path+'/verification';
+  const profile=async()=> (await request(env,path,'GET',undefined,manager)).data.supplier;
+  const update=(criterion,state,at,occurrences=1,cookie=admin)=>request(env,verifyPath,'POST',{
+    action:'record',criterion,state,source_url:'https://proof.example.com/cas',note:'Constat appuyé par une pièce de test',observed_on:at,occurrences,
+  },cookie);
+  const before=await profile(),today=now().slice(0,10),old=afterDays(now(),-120).slice(0,10);
+  assert.equal(before.confidence,0);
+  assert.equal(before.reliability,'Informations insuffisantes');
+  let requests=0;
+  t.mock.method(globalThis,'fetch',async target=>{
+    const query=new URL(target);
+    assert.equal(query.origin+query.pathname,REGISTRY);
+    assert.equal(query.searchParams.get('q'),'123456789');
+    requests++;
+    return Response.json({results:[{siren:'123456789',nom_raison_sociale:sample.legal_name,etat_administratif:'A',statut_diffusion:'O'}]});
+  });
+  assert.equal((await request(env,verifyPath,'POST',{action:'registry'},admin)).data.state,'verified');
+  assert.equal((await request(env,verifyPath,'POST',{action:'registry'},admin)).data.cached,true);
+  assert.equal(requests,1);
+  assert.equal((await profile()).confidence,25);
+  assert.equal((await update('contact','verified',today)).status,200);
+  assert.equal((await profile()).auto_verified,1);
+  assert.equal((await update('trustpilot','unavailable','')).status,200);
+  assert.equal((await profile()).risk,before.risk);
+  await update('google','concern',old,3);
+  assert.equal((await profile()).risk,before.risk+4);
+  await update('google','concern',today,3);
+  const flagged=await profile();
+  assert.equal(flagged.risk,before.risk+22);
+  assert.equal(flagged.score,before.score);
+  assert.equal(flagged.reliability,'Vigilance recommandée');
+  assert.equal(flagged.auto_verified,0);
+  assert.equal((await update('fraud','critical',today,1,manager)).status,403);
+  assert.equal((await update('fraud','critical',today)).status,200);
+  assert.equal((await profile()).risk,100);
+  const {data:{id:draft}}=await request(env,'/messages/draft','POST',{supplier_id:id},admin);
+  assert.match((await request(env,'/messages/draft','PATCH',{id:draft,action:'approve'},admin)).data.error,/critique/);
+  assert.equal((await update('fraud','unknown','',1,manager)).status,403);
+  assert.equal((await update('fraud','unknown','')).status,400);
+  await update('fraud','unknown',today);
+  await update('google','unknown','');
+  assert.equal((await profile()).auto_verified,1);
+  await request(env,path,'PATCH',{email:'achats@supplier.example.com'},manager);
+  const renamed=await profile();
+  assert.equal(renamed.identity_verified,1);
+  assert.equal(renamed.contact_verified,0);
+  const list=(await request(env,'/suppliers?review=1','GET',undefined,manager)).data;
+  assert.equal(list[0].id,id);
 });
 
 test('Gmail de test simulé, plafonds, synchronisation limitée aux fils CRM et suspension',async t=>{
@@ -223,6 +317,7 @@ test('Relances à J+3 et J+7 ouvrés du dernier envoi, préférences indépendan
   const env=environment();
   let admin=await login(env),manager=await login(env,'manager');
   const {data:{id}}=await request(env,'/suppliers','POST',sample,admin);
+  await documentedSupplier(env,id);
   const supplier=await row(env,'SELECT * FROM suppliers WHERE id=?',id);
   const initial=await queue(env,{supplier,content:{subject:'Demande',body:'Bonjour'}});
   await run(env,"UPDATE outreach_queue SET status='sent',sent_at=?,gmail_thread='crm-followup' WHERE id=?",now(),initial);
@@ -546,7 +641,15 @@ test('Premier contact immédiat sur fiche éligible, pause pendant édition et v
     }
     return Response.json({messages:[]});
   });
-  assert.equal((await create(sample)).status,200);
+  const first=await create(sample);
+  assert.equal(first.status,200);
+  await Promise.all(pending);
+  assert.equal(sends.length,0);
+  const {id}=await first.json();
+  await documentedSupplier(env,id);
+  const verified=await app.fetch(new Request(BASE+'/api/suppliers/'+id,{method:'PATCH',headers:{Origin:BASE,Cookie:cookie,'Content-Type':'application/json'},
+    body:JSON.stringify({status:'Qualifié'})}),env,{waitUntil(p){pending.push(p);}});
+  assert.equal(verified.status,200);
   await Promise.all(pending);
   assert.equal(sends.length,1);
   const extra={...sample,legal_name:'Autre SARL',website:'https://autre.example',email:'info@autre.example'};
@@ -787,6 +890,8 @@ test('Passage à contacter sans preuve, puis fiche vérifiée en horaire ouvré'
   await request(env,'/suppliers/'+id,'PATCH',{status:'À contacter'},cookie);
   assert.equal((await row(env,"SELECT json_extract(details,'$.contactSearch') state FROM suppliers")).state,'pending');
   assert.equal((await row(env,'SELECT count(*) n FROM outreach_queue')).n,0);
+  assert.equal((await request(env,'/suppliers/'+id,'PATCH',{...sample,status:'Qualifié'},cookie)).status,200);
+  await documentedSupplier(env,id);
   for(let i=0;i<2;i++){
     const response=await app.fetch(new Request(BASE+'/api/suppliers/'+id,{method:'PATCH',
       headers:{Origin:BASE,Cookie:cookie,'Content-Type':'application/json'},body:JSON.stringify({...sample,status:'À contacter'})}),env,{waitUntil(p){pending.push(p);}});
@@ -806,6 +911,8 @@ test('Estimation du premier contact avec file, week-end, heure d’été, plafon
   const id=await create(sample);
   t.mock.timers.tick(1000);
   const other=await create({...sample,name:'Autre',website:'https://autre.example',legal_name:'Autre',email:'pro@autre.example'});
+  await documentedSupplier(env,id);
+  await documentedSupplier(env,other);
   assert.equal((await forecast(id)).at,'2026-03-30T07:01:00.000Z');
   assert.equal((await forecast(other)).at,'2026-03-30T07:16:00.000Z');
   await run(env,'UPDATE settings SET max_new=1');
@@ -883,6 +990,8 @@ test('un premier envoi automatique exige des pièces de qualification et respect
   const weak={...input,name:'Entreprise sans catalogue',legal_name:'Entreprise sans catalogue SAS',registry:'987654321',
     website:'https://weak.example.com',email:'contact@weak.example.com',details:{...sample.details,contactEvidence:'https://weak.example.com/contact',products:''}};
   const other=await request(env,'/suppliers','POST',weak,cookie);
+  await documentedSupplier(env,data.id);
+  await documentedSupplier(env,other.data.id);
   await run(env,'INSERT INTO gmail_connection VALUES (1,?,?,?)',env.GMAIL_ACCOUNT,
     await seal(env,{refresh:'fixture-token'}),now());
   await run(env,"UPDATE settings SET gmail_test_at=?,mode='automatic',sending_paused=0 WHERE id=1",now());

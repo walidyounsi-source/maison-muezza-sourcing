@@ -449,7 +449,8 @@ const automaticEligibility=`s.status IN ('Qualifié','À contacter','Brouillon p
 
 function automaticallyQualified(env,settings,id){
   return row(env,`SELECT s.id FROM suppliers s JOIN supplier_opportunity_scores points ON points.id=s.id
-    WHERE s.id=? AND s.risk<60 AND points.opportunity_score>=? AND ${automaticEligibility}`,id,automaticThreshold(settings));
+    JOIN supplier_assessments assessment ON assessment.id=s.id
+    WHERE s.id=? AND assessment.auto_verified=1 AND points.opportunity_score>=? AND ${automaticEligibility}`,id,automaticThreshold(settings));
 }
 
 async function dispatch(env,token,item,settings,supplier,parent,manual,syncLabels=false) {
@@ -487,7 +488,8 @@ async function dispatch(env,token,item,settings,supplier,parent,manual,syncLabel
   if(!manual&&!temporarilyPaused&&item.supplier_id&&item.status==='draft'&&gate.mode!=='automatic')error='Validation requise';
   if(item.kind==='report'&&(!gate.report_mail||item.recipient!==gmailAccount(env))) error='Rapports Gmail désactivés';
   if(supplier) {
-    const current=await row(env,'SELECT * FROM suppliers WHERE id=?',supplier.id);
+    const current=await row(env,`SELECT s.*,a.risk effective_risk,a.critical,a.auto_verified,a.version AS assessment_version FROM suppliers s
+      JOIN supplier_assessments a ON a.id=s.id WHERE s.id=?`,supplier.id);
     const reasons=JSON.parse(current.reasons);
     const compliance=await row(env,"SELECT 1 FROM compliance_checks WHERE owner_type='supplier' AND owner_id=? AND state='risk' LIMIT 1",current.id);
     const excluded=await recipientsExcluded(env,current,addresses);
@@ -495,12 +497,13 @@ async function dispatch(env,token,item,settings,supplier,parent,manual,syncLabel
         (!item.compose_mode&&current.email!==item.recipient)||
         !JSON.parse(current.details).outreachBasis) error='Prospection non autorisée pour cette fiche';
     if(compliance||reasons.includes('Restrictions de revente à vérifier'))error='Contrôles de conformité ou restrictions de revente à résoudre sur la fiche fournisseur';
-    if(current.risk>=60&&!error){
+    if(current.critical)error='Envoi bloqué par un risque critique documenté sur la fiche fournisseur';
+    if(current.effective_risk>=60&&!error){
       if(!manual||scheduled)error='Risque élevé · envoi automatique ou programmé bloqué';
-      else if(manual.exceptional!==true||manual.supplierVersion!==current.updated_at)error='Revoyez le risque sur la fiche et confirmez le contact exceptionnel';
+      else if(manual.exceptional!==true||manual.supplierVersion!==current.assessment_version)error='Revoyez le risque sur la fiche et confirmez le contact exceptionnel';
       else await audit(env,manual.actor,'outreach.exceptional-contact',item.id);
     }
-    if(!manual&&!error&&item.kind==='initial'&&item.status==='draft'&&!await automaticallyQualified(env,gate,current.id))
+    if(!manual&&!error&&item.status==='draft'&&(!current.auto_verified||item.kind==='initial'&&!await automaticallyQualified(env,gate,current.id)))
       error='Qualification automatique insuffisante';
     if (followup) {
       const thread=parent?.gmail_thread?await row(env,'SELECT replied_at FROM email_threads WHERE gmail_id=?',parent.gmail_thread):null;
@@ -528,6 +531,12 @@ async function dispatch(env,token,item,settings,supplier,parent,manual,syncLabel
     const response=await gmail(env,token,'/messages/send','POST',{raw:mime(item,reference,gmailAccount(env),gate.signature,source,files),
       ...(parent?.gmail_thread&&item.compose_mode!=='forward'?{threadId:parent.gmail_thread}:{})},async()=>{
       if(supplier&&await recipientsExcluded(env,supplier,addresses))return false;
+      if(supplier){
+        const assessment=await row(env,'SELECT critical,risk,auto_verified,compliance_risk,version FROM supplier_assessments WHERE id=?',supplier.id);
+        if(!assessment||assessment.critical||assessment.compliance_risk||
+          (assessment.risk>=60&&(!manual||scheduled||!manual.exceptional||manual.supplierVersion!==assessment.version))||
+          (!manual&&item.status==='draft'&&!assessment.auto_verified))return false;
+      }
       const current=await row(env,`SELECT automation_paused,sending_paused,simulation,mode,send_fault,gmail_test_at,followup_auto,
         EXISTS(SELECT 1 FROM gmail_connection WHERE account=?) AS connected FROM settings WHERE id=1`,gmailAccount(env));
       if(!current.connected||current.simulation||current.send_fault)return false;
@@ -614,14 +623,13 @@ export async function firstContact(env,id,ctx){
       OR (x.kind='email' AND x.value=s.email) OR (x.kind='domain' AND x.value=s.domain))`,id);
   if(!supplier)return;
   const message=await queue(env,{supplier,content:draft(supplier,settings.signature)});
-  if(!message)return;
-  await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=? AND status=?",id,supplier.status);
+  if(message)await run(env,"UPDATE suppliers SET status='Brouillon prêt' WHERE id=? AND status=?",id,supplier.status);
   if(settings.mode==='automatic'&&!settings.simulation&&sendingWindow(supplier.country,JSON.parse(supplier.details).timezone)){
     ctx.waitUntil(lease(env,'gmail',120,async()=>{
       const gate=await row(env,'SELECT * FROM settings WHERE id=1');
       if(gate.mode!=='automatic'||gate.simulation||gate.automation_paused||gate.sending_paused||gate.send_fault||!gate.gmail_test_at)return;
       if(await row(env,"SELECT 1 FROM outreach_queue WHERE status IN ('uncertain','sending') LIMIT 1"))return;
-      const item=await row(env,"SELECT * FROM outreach_queue WHERE id=? AND status='draft' AND held=0",message);
+      const item=await row(env,"SELECT * FROM outreach_queue WHERE supplier_id=? AND kind='initial' AND status='draft' AND held=0",id);
       if(!item||!await automaticallyQualified(env,gate,supplier.id))return;
       const token=await access(env);
       if(token)await dispatch(env,token,item,gate,supplier);
@@ -633,7 +641,8 @@ export async function firstContact(env,id,ctx){
 
 async function prepare(env,settings) {
   const suppliers=await rows(env,`SELECT s.* FROM suppliers s JOIN supplier_opportunity_scores points ON points.id=s.id
-    WHERE points.opportunity_score>=? AND s.status='À contacter' AND s.published=1 AND s.risk<60 AND s.country<>''
+    JOIN supplier_assessments assessment ON assessment.id=s.id
+    WHERE points.opportunity_score>=? AND s.status='À contacter' AND s.published=1 AND assessment.risk<60 AND s.country<>''
     AND json_extract(s.details,'$.outreachBasis')<>'' AND
     NOT EXISTS (SELECT 1 FROM outreach_queue o WHERE o.supplier_id=s.id AND o.kind='initial')
     AND NOT EXISTS (SELECT 1 FROM suppression_list x WHERE (x.kind='supplier' AND x.value=s.id)
@@ -664,11 +673,13 @@ function dueMessages(env,settings,at){
   return rows(env,`SELECT o.*,s.country,json_extract(s.details,'$.timezone') zone
     FROM outreach_queue o JOIN suppliers s ON s.id=o.supplier_id
     LEFT JOIN supplier_opportunity_scores points ON points.id=s.id
+    JOIN supplier_assessments assessment ON assessment.id=s.id
     WHERE o.held=0 AND o.dispatch_mode IS NOT 'scheduled' AND o.scheduled_at<=? AND (o.status='approved' OR (?='automatic' AND o.status='draft'
+      AND assessment.auto_verified=1
       AND ((?=1 AND o.kind IN ('follow7','follow21')) OR (o.kind='initial' AND points.opportunity_score>=? AND ${automaticEligibility}))))
     AND (o.kind<>'initial' OR s.status<>'À vérifier') AND s.published=1
     AND s.status NOT IN ('Non intéressé','Exclu','Ne plus contacter') AND (s.email=o.recipient OR o.compose_mode IS NOT NULL)
-    AND json_extract(s.details,'$.outreachBasis')<>'' AND s.risk<60
+    AND json_extract(s.details,'$.outreachBasis')<>'' AND assessment.risk<60
     AND NOT EXISTS (SELECT 1 FROM suppression_list x WHERE (x.kind='supplier' AND x.value=s.id)
       OR (x.kind='email' AND x.value=s.email) OR (x.kind='domain' AND x.value=s.domain))
     AND (o.kind NOT IN ('follow7','follow21') OR EXISTS (SELECT 1 FROM outreach_queue initial JOIN email_threads t ON t.gmail_id=initial.gmail_thread

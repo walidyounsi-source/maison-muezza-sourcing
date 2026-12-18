@@ -261,10 +261,11 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
           {m.gmail_id&&data.files?.filter((file:Data)=>file.message_id===m.gmail_id).map((file:Data)=>
             <GmailFile key={file.id} file={file} refresh={r.refresh}/>)}
           {m.error&&<span className="muted">{m.error}</span>}
+          {drafting&&m.supplier_critical===1&&<Feedback error="Envoi bloqué par un risque critique documenté sur la fiche fournisseur."/>}
           <div className="page-actions">
             {drafting&&<>
-              {manualReady&&<button className="btn" disabled={a.busy} onClick={()=>change(m,'send-now')}>{tab==='followups'?'Relancer immédiatement':m.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
-              {m.status==='draft'&&!automatic(m)&&<button className="btn primary" disabled={a.busy} onClick={()=>change(m,'approve')}>Valider l’envoi</button>}
+              {manualReady&&m.supplier_critical!==1&&<button className="btn" disabled={a.busy} onClick={()=>change(m,'send-now')}>{tab==='followups'?'Relancer immédiatement':m.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
+              {m.status==='draft'&&!automatic(m)&&m.supplier_critical!==1&&<button className="btn primary" disabled={a.busy} onClick={()=>change(m,'approve')}>Valider l’envoi</button>}
               <button className="btn" disabled={a.busy} onClick={()=>change(m,'hold')}>Modifier</button>
               {tab==='followups'?<>
                 <button className="btn" disabled={a.busy} onClick={()=>setPostpone(m)}>Reporter</button>
@@ -348,8 +349,8 @@ export function Messaging({initial,supplier,isDemo,isAdmin,navigate}:{initial:st
         </fieldset>}
         <div className="page-actions">
           <button type="submit" className="btn" value="save" disabled={a.busy||saving.current}>Enregistrer le brouillon</button>
-          <button type="submit" className="btn primary" value="approve" disabled={a.busy||saving.current}>Valider l’envoi</button>
-          {manualReady&&<button type="submit" className="btn" value="send-now" disabled={a.busy||saving.current}>{edit.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
+          <button type="submit" className="btn primary" value="approve" disabled={a.busy||saving.current||edit.supplier_critical===1}>Valider l’envoi</button>
+          {manualReady&&edit.supplier_critical!==1&&<button type="submit" className="btn" value="send-now" disabled={a.busy||saving.current}>{edit.supplier_risk>=60?'Autoriser exceptionnellement le contact':'Envoyer maintenant'}</button>}
         </div>
       </form>
     </Modal>}

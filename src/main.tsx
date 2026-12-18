@@ -125,7 +125,7 @@ function App(){
   </div>;
   const active=nav.find(n=>n.path===pathname||n.path!=='/'&&pathname.startsWith(n.path+'/'))??nav[0];
   let page:ReactNode;
-  if(pathname.startsWith('/fournisseurs/'))page=<SupplierDetail key={pathname} id={pathname.split('/').at(-1)??''} isDemo={isDemo} navigate={navigate}/>;
+  if(pathname.startsWith('/fournisseurs/'))page=<SupplierDetail key={pathname} id={pathname.split('/').at(-1)??''} isDemo={isDemo} isAdmin={isAdmin} navigate={navigate}/>;
   else switch(pathname){
     case '/sourcing':page=<Sourcing key={visit} isDemo={isDemo} isAdmin={isAdmin} navigate={navigate}/>;break;
     case '/fournisseurs':page=<Suppliers key={route} isDemo={isDemo} navigate={navigate} initialStatus={loc.searchParams.get('status')??''}/>;break;
