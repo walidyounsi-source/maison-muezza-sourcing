@@ -70,12 +70,14 @@ function contactStatus(s:Data,m:Data|undefined,d:Data){
   if(m?.status==='uncertain')return 'Envoi à vérifier dans Gmail';
   if(m?.status==='sending')return 'Envoi en cours';
   if(['Exclu','Non intéressé','Ne plus contacter'].includes(s.status))return 'Contact désactivé';
+  if(s.critical)return 'Envoi bloqué · risque critique documenté';
   if(!s.published&&(s.details.contactSearch==='pending'||s.status==='À contacter'&&s.details.contactSearch!=='missing'))return 'Recherche d’adresse demandée · premier contact après vérification';
   if(!s.email&&s.details.contactSearch==='missing')return 'Adresse introuvable · sélectionnez Modifier pour compléter cette fiche';
   if(s.status==='À vérifier'&&s.details.contactSearch==='manual')return 'Envoi suspendu · choisissez « À contacter » pour rechercher une adresse';
   if(s.status==='À vérifier')return s.published?'Adresse publiée · envoi suspendu tant que la fiche reste à vérifier':'Qualification en attente · aucune action demandée';
   if(!s.published||!s.details.outreachBasis||!s.country)return 'Envoi bloqué · vérifiez le pays, l’adresse et sa source';
-  if(s.risk>=60)return 'Envoi bloqué · risque élevé';
+  if(s.risk>=60)return 'Envoi automatique bloqué · risque élevé';
+  if(d.mode==='automatic'&&s.auto_verified===0&&(!m||m.status==='draft'&&!m.held))return 'Envoi automatique en attente des vérifications fournisseur';
   if(!m&&s.status==='À contacter'&&d.mode!=='manual')return 'Premier contact demandé · préparation au prochain cycle Gmail si la fiche est éligible';
   if(!m)return d.mode==='manual'?'Mode manuel · préparez un brouillon dans Échanges':'Aucun premier contact programmé';
   if(m.recipient!==s.email)return 'Envoi bloqué · adresse différente du brouillon';
@@ -107,6 +109,7 @@ function ContactNotice({supplier,initial,delivery,estimate,open}:{supplier:Data;
     <div><strong>{title}</strong>
       {scheduled&&<small>{estimate.full?'Plafond du jour atteint. ':''}Estimation selon la file actuelle. La cloche confirmera l’envoi.</small>}
       {queued&&estimate?.immediate&&<small>En attente de confirmation par Gmail.</small>}
+      {!sent&&supplier.risk>=60&&<small>{supplier.critical?'Consultez le signalement dans Vérification.':'Consultez les raisons et les sources sur la fiche. Un administrateur peut confirmer un contact manuel si les contrôles de conformité le permettent.'}</small>}
     </div>
     {initial&&<button className="btn" onClick={open}>Voir les messages</button>}
   </div>;
@@ -116,7 +119,8 @@ export function Suppliers({isDemo,navigate,initialStatus=''}:{isDemo:boolean;nav
   const [query,setQuery]=useState(''),[status,setStatus]=useState(initialStatus),[market,setMarket]=useState('');
   const [category,setCategory]=useState(''),[brand,setBrand]=useState(''),[page,setPage]=useState(0);
   const [kanban,setKanban]=useState(false),[form,setForm]=useState(false),[importing,setImporting]=useState(false);
-  const args=new URLSearchParams({q:query,status,country:market.toUpperCase(),category,brand,offset:String(page*100)});
+  const [review,setReview]=useState(false);
+  const args=new URLSearchParams({q:query,status,country:market.toUpperCase(),category,brand,review:review?'1':'0',offset:String(page*100)});
   const {data,error,refresh}=useData<Data[]>('/suppliers?'+args,!isDemo);
   const a=useAction();
   const values=isDemo?demoSuppliers.filter(s=>s.name.toLowerCase().includes(query.toLowerCase())&&
@@ -139,6 +143,7 @@ export function Suppliers({isDemo,navigate,initialStatus=''}:{isDemo:boolean;nav
       <select aria-label="Catégorie" value={category} onChange={e=>{setCategory(e.target.value);setPage(0);}}><option value="">Catégories</option><Options values={CATEGORIES}/></select>
       <input aria-label="Code pays" className="short-input" value={market} placeholder="Pays (ISO)" maxLength={2} onChange={e=>{setMarket(e.target.value);setPage(0);}}/>
       <input aria-label="Marque" className="short-input" value={brand} placeholder="Marque" onChange={e=>{setBrand(e.target.value);setPage(0);}}/>
+      {!isDemo&&<button className="btn" aria-pressed={review} onClick={()=>{setReview(!review);setPage(0);}}>À vérifier</button>}
       <div className="segmented"><button className={!kanban?'active':''} onClick={()=>setKanban(false)} aria-label="Tableau"><List size={17}/></button>
         <button className={kanban?'active':''} onClick={()=>setKanban(true)} aria-label="Kanban"><LayoutGrid size={16}/></button></div>
     </div>
@@ -147,9 +152,9 @@ export function Suppliers({isDemo,navigate,initialStatus=''}:{isDemo:boolean;nav
         <section key={column} className="kanban-column"><h3>{column} <Badge>{values.filter(s=>s.status===column).length}</Badge></h3>
           {values.filter(s=>s.status===column).map(s=><button className="panel mini-card" key={s.id} onClick={()=>open(s.id)}>
             <strong>{s.name}</strong><small>{country(s.country)} · {s.category}</small><Badge tone="gold">{s.score}/100</Badge></button>)}</section>)}</div>:
-      <div className="panel table-wrap supplier-table"><table><thead><tr><th>Fournisseur</th><th>Pays</th><th>Marques</th><th>Statut</th><th>Score</th><th/></tr></thead>
+      <div className="panel table-wrap supplier-table"><table><thead><tr><th>Fournisseur</th><th>Pays</th><th>Marques</th><th>Statut</th><th>Pertinence</th><th/></tr></thead>
         <tbody>{values.map(s=><tr key={s.id}><td><button className="table-link" onClick={()=>open(s.id)}>{'favorite' in s&&s.favorite===1&&<Star size={13}/>}
-          <span><strong>{s.name}</strong><small>{s.category||'Catégorie à vérifier'}</small></span></button></td>
+          <span><strong>{s.name}</strong><small>{s.category||'Catégorie à vérifier'}{'reliability' in s&&s.reliability?' · '+s.reliability:''}</small></span></button></td>
           <td>{country(s.country)}</td><td><CompactBrands value={s.brands}/></td><td><Badge tone={statusTone(s.status)}>{s.status}</Badge></td>
           <td><strong>{s.score}</strong><small className="inline-muted"> / 100</small></td>
           <td><button aria-label={'Ouvrir '+s.name} className="icon-btn" onClick={()=>open(s.id)}><ArrowUpRight size={17}/></button></td>
@@ -199,7 +204,57 @@ export function Compliance({id,type,checks,refresh}:{id:string;type:'supplier'|'
   </>;
 }
 
-export function SupplierDetail({id,isDemo,navigate}:{id:string;isDemo:boolean;navigate:(p:string)=>void}){
+const verificationLabels:Record<string,string>={unknown:'Non vérifié',unavailable:'Non vérifié · source indisponible',
+  verified:'Vérifié',concern:'Vigilance',critical:'Risque critique'};
+const verificationTone=(state:string)=>state==='critical'?'red':state==='concern'?'gold':state==='verified'?'green':'neutral';
+function Verification({data,isAdmin,refresh}:{data:Data;isAdmin:boolean;refresh:()=>void}){
+  const [selected,setSelected]=useState(''),a=useAction();
+  const evidence:Data[]=data.verifications;
+  const current=evidence.find(entry=>entry.criterion===selected&&entry.provider==='manual');
+  const path='/suppliers/'+data.supplier.id+'/verification';
+  return <Section title="Vérification du fournisseur" action={data.registryAvailable&&<button className="btn" disabled={a.busy} onClick={()=>void a.act(async()=>{
+    await api(path,'POST',{action:'registry'});refresh();
+  },'Résultat du registre actualisé.')}>Contrôler le registre français</button>}>
+    <div className="stack padded">
+      <Feedback error={a.error} notice={a.notice}/>
+      <p>{data.supplier.reliability} · {data.supplier.verified_count} contrôle(s) étayé(s) et à jour</p>
+      <p>Les avis et signalements sont documentés à partir des sources consultées. Indiquez la date du fait, le nombre de cas distincts et les justificatifs.</p>
+      {Object.entries(data.verificationCriteria as Record<string,string>).map(([key,label])=>{
+        const entries=evidence.filter(entry=>entry.criterion===key);
+        const critical=entries.some(entry=>entry.provider==='manual'&&entry.state==='critical');
+        return <div key={key} className="record stack">
+          <div className="row"><strong>{label}</strong><button className="btn" disabled={critical&&!isAdmin||a.busy} onClick={()=>setSelected(key)}>Documenter {label}</button></div>
+          {!entries.length&&<small>Non vérifié</small>}
+          {entries.map(entry=>{
+            const state=entry.state==='verified'&&!entry.current?'expired':entry.state;
+            return <div key={entry.provider} className="stack">
+              <span><Badge tone={verificationTone(state)}>{verificationLabels[state]??'À revérifier'}</Badge> · {entry.provider==='registry'?'Connecteur officiel':'Contrôle manuel'}</span>
+              {entry.note&&<span>{entry.note}</span>}
+              <small>Observation du {formatDate(entry.observed_on)} · contrôle le {formatDate(entry.checked_at,true)}
+                {entry.occurrences>1&&` · ${entry.occurrences} cas documentés`}</small>
+              {entry.source_url&&<LinkOut href={entry.source_url}>{new URL(entry.source_url).hostname}</LinkOut>}
+            </div>;
+          })}
+        </div>;
+      })}
+    </div>
+    {selected&&<Modal title={'Documenter · '+data.verificationCriteria[selected]} close={()=>setSelected('')}>
+      <Feedback error={a.error}/>
+      <Form busy={a.busy} onSubmit={form=>void a.act(async()=>{
+        await api(path,'POST',{action:'record',criterion:selected,...Object.fromEntries(form)});refresh();setSelected('');
+      },'Contrôle enregistré.')}>
+        <Select label="Résultat" name="state" value={current?.state??'unknown'}>{Object.entries(verificationLabels)
+          .filter(([state])=>state!=='critical'||isAdmin&&['fraud','authenticity'].includes(selected)).map(([state,label])=><option key={state} value={state}>{label}</option>)}</Select>
+        <Field label="Lien HTTPS de la source" name="source_url" type="url" value={current?.source_url}/>
+        <Field label="Date du fait observé" name="observed_on" type="date" value={current?.observed_on}/>
+        <Field label="Nombre de cas distincts" name="occurrences" type="number" min={1} max={100} value={current?.occurrences??1}/>
+        <Area label="Constat et justificatif" name="note" value={current?.note}/>
+      </Form>
+    </Modal>}
+  </Section>;
+}
+
+export function SupplierDetail({id,isDemo,isAdmin,initialSection,navigate}:{id:string;isDemo:boolean;isAdmin:boolean;initialSection:string|null;navigate:(p:string)=>void}){
   const [fast,setFast]=useState(false);
   const result=useData('/suppliers/'+id,!isDemo,fast?3000:30000);
   useEffect(()=>{
@@ -208,7 +263,7 @@ export function SupplierDetail({id,isDemo,navigate}:{id:string;isDemo:boolean;na
     return ()=>clearTimeout(timeout);
   },[fast]);
   const a=useAction();
-  const [edit,setEdit]=useState(false),[tab,setTab]=useState('Informations');
+  const [edit,setEdit]=useState(false),[tab,setTab]=useState(initialSection==='verification'?'Vérification':'Informations');
   const example=demoSuppliers.find(s=>s.id===id);
   const data=isDemo&&example?{supplier:{...example,details:{},reasons:['Exemple de qualification']},sources:[],check:[],docs:[],exchanges:[],replies:[]}:result.data;
   if(!data)return result.error?<Feedback error={result.error}/>:isDemo?<Empty>Fournisseur indisponible.</Empty>:<Loading/>;
@@ -224,18 +279,19 @@ export function SupplierDetail({id,isDemo,navigate}:{id:string;isDemo:boolean;na
     {!isDemo&&<ContactNotice key={[s.updated_at,initial?.status,data.estimate?.at].join('-')} supplier={s} initial={initial} delivery={delivery} estimate={data.estimate}
       open={()=>navigate('/messagerie?vue='+box+'&supplier='+id)}/>}
     <div className="detail-meta"><Badge tone={statusTone(s.status)}>{s.status}</Badge><Badge tone="gold">Pertinence {s.score}/100</Badge>
-      <Badge>Confiance {s.confidence??'—'}/100</Badge><Badge tone={s.risk>=60?'red':'neutral'}>Risque {s.risk??'—'}/100</Badge></div>
+      <Badge>Confiance {s.confidence??'—'}/100</Badge><Badge tone={s.risk>=60?'red':'neutral'}>Risque {s.risk??'—'}/100</Badge>
+      {s.reliability&&<Badge tone={s.critical?'red':'neutral'}>{s.reliability}</Badge>}</div>
     {data.opportunityScore&&<Section title="Potentiel commercial">
       <div className="padded stack">
-        <strong>{data.opportunityScore.opportunity_score} / 100 · éléments documentés</strong>
-        <small>Marques {data.opportunityScore.brand_points}/30 · Prix et lots {data.opportunityScore.price_points}/25 · Traçabilité {data.opportunityScore.trust_points}/15 · Minimum {data.opportunityScore.moq_points}/10 · Livraison {data.opportunityScore.logistics_points}/10 · Récurrence {data.opportunityScore.recurrence_points}/10</small>
+        <small>Marques {data.opportunityScore.brand_points}/30 · Prix et lots {data.opportunityScore.price_points}/30 · Activité {data.opportunityScore.business_points}/10 · Minimum {data.opportunityScore.moq_points}/10 · Livraison {data.opportunityScore.logistics_points}/10 · Récurrence {data.opportunityScore.recurrence_points}/10</small>
         <small>Informations à vérifier · {[
           ['price_known','tarifs et lots'],['moq_known','minimum de commande'],['logistics_known','livraison en France'],
           ['recurrence_known','récurrence'],['provenance_known','provenance'],
         ].filter(([key])=>!data.opportunityScore[key]).map(([,label])=>label).join(', ')||'aucune parmi ces critères'}.</small>
       </div>
     </Section>}
-    <div className="tabs">{['Informations','Échanges','Documents','Conformité'].map(t=><button key={t} className={tab===t?'active':''} onClick={()=>setTab(t)}>{t}</button>)}</div>
+    <div className="tabs">{['Informations','Vérification','Échanges','Documents','Conformité'].map(t=><button key={t} className={tab===t?'active':''} onClick={()=>setTab(t)}>{t}</button>)}</div>
+    {tab==='Vérification'&&(isDemo?<Empty>Les contrôles sont disponibles dans l’espace authentifié.</Empty>:<Verification data={data} isAdmin={isAdmin} refresh={result.refresh}/>)}
     {tab==='Informations'&&<div className="split">
       <Section title="Coordonnées et conditions"><div className="details-list">
         {Object.entries({website:s.website,email:s.email,registry:s.registry,brands:s.brands,...s.details}).filter(([k,v])=>v&&k!=='contactSearch').map(([name,value])=>
@@ -243,7 +299,7 @@ export function SupplierDetail({id,isDemo,navigate}:{id:string;isDemo:boolean;na
             <strong>{name==='website'||name==='contactEvidence'?<LinkOut href={String(value)}>{String(value)}</LinkOut>:String(value)}</strong></div>)}
         </div></Section>
       <div className="stack"><Section title="Qualification"><ul className="plain-list">{s.reasons.map((reason:string)=><li key={reason}>{reason}</li>)}</ul></Section>
-        <Section title="Sources vérifiées">{data.sources.length?<div className="stack padded">{data.sources.map((source:Data)=>
+        <Section title="Sources consultées">{data.sources.length?<div className="stack padded">{data.sources.map((source:Data)=>
           <div key={source.url}><LinkOut href={source.url}>{source.url}</LinkOut><small>{formatDate(source.checked_at,true)}</small></div>)}</div>:<Empty>Aucune preuve ajoutée.</Empty>}</Section></div>
     </div>}
     {tab==='Échanges'&&<Section title="Historique" action={<div className="page-actions">

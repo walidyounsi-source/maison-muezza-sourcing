@@ -72,7 +72,7 @@ export default function Dashboard({isDemo,navigate}:{isDemo:boolean;navigate:(pa
           <div><span className="activity-icon"><Mail size={16}/></span><span><strong>Prochaine vérification Gmail</strong><small>{isDemo?'Démonstration':view.connected?formatDate(data?.nextGmail,true):'Gmail déconnecté'}</small></span></div>
           <div><span className="activity-icon"><Target size={16}/></span><span><strong>Cycles de sourcing</strong><small>{isDemo?96:data?.capacity?.sourceSlots??1440/settings.source_minutes} par jour · 7 j / 7</small></span></div>
         </div>
-        <div className="quota-list">{[['Premiers contacts',c.used_initial,settings.max_new],['Tous les envois, tests et rapports inclus',c.used_total,settings.max_mail]].map(([label,used,limit])=>
+        <div className="quota-list">{[['Premiers contacts',c.used_initial,settings.max_new],['Destinataires, tests et rapports inclus',c.used_total,settings.max_mail]].map(([label,used,limit])=>
           <div key={label}><div><span>{label}</span><strong>{used} / {limit}</strong></div><progress value={used} max={Number(limit)}/></div>)}
           <More href="/sourcing" navigate={navigate}>Voir les recherches</More></div>
       </Section>

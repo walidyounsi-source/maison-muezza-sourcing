@@ -9,8 +9,8 @@ const labels = {
     'Chaque requête Gmail lancée compte pour une opération interne. Google attribue ses propres unités à chaque méthode. Réinitialisation à minuit UTC.'],
   'first-contact':['Nouveaux fournisseurs contactés','Premiers e-mails de prospection commerciale.',
     'Les premiers envois confirmés et les tentatives en cours ou incertaines occupent une place. Réinitialisation à minuit, heure de Paris.'],
-  sent:['Total des e-mails envoyés','Prospection, relances, tests et rapports.',
-    'Tous les envois confirmés et les tentatives en cours ou incertaines occupent une place. Réinitialisation à minuit, heure de Paris.'],
+  sent:['Destinataires des envois','Prospection, relances, tests et rapports.',
+    'Chaque adresse en À, CC ou CCI compte pour une place dès la tentative d’envoi. Réinitialisation à minuit, heure de Paris.'],
 } as const;
 
 export const demoQuota:Quota[] = [['source',42,300],['gmail-api',820,1000],['first-contact',5,5],['sent',7,10]]

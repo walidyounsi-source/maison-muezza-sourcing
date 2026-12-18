@@ -4,8 +4,13 @@ export const q = (env,sql,...params) => env.DB.prepare(sql).bind(...params);
 export const row = (env,sql,...params) => q(env,sql,...params).first();
 export const rows = async (env,sql,...params) => (await q(env,sql,...params).all()).results;
 export const run = (env,sql,...params) => q(env,sql,...params).run();
+export const supplierScores=`p.opportunity_score AS assessed_score,a.confidence AS assessed_confidence,a.risk AS assessed_risk,
+  a.level AS reliability,a.auto_verified,a.critical,a.concerns,a.verified_count,a.identity_verified,a.contact_verified`;
+export const supplierAssessmentJoins='JOIN supplier_assessments a ON a.id=s.id JOIN supplier_opportunity_scores p ON p.id=s.id';
 export function parseSupplier(s) {
-  return {...s, details:JSON.parse(s.details),reasons:JSON.parse(s.reasons)};
+  const {assessed_score,assessed_confidence,assessed_risk,...supplier}=s;
+  return {...supplier,score:assessed_score??supplier.score,confidence:assessed_confidence??supplier.confidence,
+    risk:assessed_risk??supplier.risk,details:JSON.parse(s.details),reasons:JSON.parse(s.reasons)};
 }
 export const audit = (env,actor,action,target) =>
   run(env,'INSERT INTO audit_logs VALUES (?,?,?,?,?)',uuid(),actor,action,target,now());

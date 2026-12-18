@@ -59,8 +59,8 @@ function parisReset(date) {
 
 export async function quotas(env,settings,date=new Date()) {
   const usage=await rows(env,"SELECT unit,count FROM quota_usage WHERE day=? AND unit IN ('source','gmail-api')",date.toISOString().slice(0,10));
-  const mail=await row(env,`SELECT count(*) reserved,coalesce(sum(kind='initial'),0) first_reserved,
-    coalesce(sum(status='sent'),0) sent,coalesce(sum(status='sent' AND kind='initial'),0) first_sent
+  const mail=await row(env,`SELECT coalesce(sum(recipient_count),0) reserved,coalesce(sum(kind='initial'),0) first_reserved,
+    coalesce(sum(recipient_count) FILTER (WHERE status='sent'),0) sent,coalesce(sum(status='sent' AND kind='initial'),0) first_sent
     FROM outreach_queue WHERE dispatch_day=?`,unixDayParis(date));
   const limits={source:settings.source_limit,'gmail-api':settings.gmail_limit,...sendLimits(settings)};
   const utc=new Date(date);

@@ -1,5 +1,6 @@
-import {PushSettings} from './push';
-import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import {Notifications} from './notifications';
+import {AccessPanel,connectPasskey,supportsPasskeys} from './access';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ArrowDown, ArrowRight, Bell, BookOpen, Building2, Calculator, ChevronDown, ChevronRight, CircleHelp, FileStack, Gem, LayoutDashboard, LogIn, LogOut, Mail, Menu, Radar, Search, Settings as SettingsIcon, ShieldCheck, Tags, X } from 'lucide-react';
 import Dashboard from './dashboard';
@@ -7,7 +8,8 @@ import { Catalogues, Gems, Profitability } from './commercial';
 import { Messaging, Settings } from './messaging';
 import { Brands, GlobalSearch, Reports, Sourcing } from './sourcing';
 import { SupplierDetail, Suppliers } from './suppliers';
-import { api, Badge, Feedback, Field, formatDate, Form, Loading, Modal, type Role, Select, useAction } from './ui';
+import { ThemeSelect } from './theme';
+import { api, Badge, Feedback, Field, Form, Loading, Modal, type Role, Select, useAction } from './ui';
 import './style.css';
 
 const nav=[
@@ -22,53 +24,7 @@ const nav=[
   {path:'/rapports',label:'Rapports',icon:BookOpen},
   {path:'/parametres',label:'Paramètres',icon:SettingsIcon},
 ];
-type Activity={id:number;title:string;route:string;created_at:string};
-function Notifications({role,navigate}:{role:Role;navigate:(path:string)=>void}){
-  const key='muezza.notifications.'+role;
-  const [events,setEvents]=useState<Activity[]>([]);
-  const [seen,setSeen]=useState(()=>Number(localStorage.getItem(key)||0));
-  const [open,setOpen]=useState(false),[error,setError]=useState('');
-  useEffect(()=>{
-    let active=true;
-    async function refresh(){
-      try{
-        const result=await api<{events:Activity[]}>('/notifications');
-        if(active){setEvents(result.events);setError('');}
-      }catch{if(active)setError('Notifications indisponibles');}
-    }
-    void refresh();
-    const timer=setInterval(refresh,30000);
-    window.addEventListener('focus',refresh);
-    return ()=>{active=false;clearInterval(timer);window.removeEventListener('focus',refresh);};
-  },[open]);
-  const [all,setAll]=useState(false);
-  const attention=events.filter(event=>event.route.includes('vue=inbox')||event.route.includes('section=gmail')||event.title.startsWith('À valider')||event.title.startsWith('E-mail introuvable'));
-  const count=attention.filter(event=>event.id>seen).length;
-  const visible=all?events:attention;
-  return <>
-    <button className="icon-btn bell" aria-label={count+' notifications à traiter'} onClick={()=>setOpen(true)}>
-      <Bell size={18}/><span aria-live="polite">{count||error?' '+(count||'!'):''}</span>
-    </button>
-    {open&&<Modal title="Notifications" close={()=>setOpen(false)}>
-      <div className="stack">
-        <Feedback error={error}/>
-        <PushSettings/>
-        <div className="tabs">
-          <button className={!all?'active':''} onClick={()=>setAll(false)}>À traiter ({count})</button>
-          <button className={all?'active':''} onClick={()=>setAll(true)}>Toute l’activité</button>
-        </div>
-        {events.some(event=>event.id>seen)&&<button className="btn" onClick={()=>{setSeen(events[0].id);localStorage.setItem(key,String(events[0].id));}}>Tout marquer comme lu</button>}
-        {!visible.length&&!error&&<p>Aucune notification récente.</p>}
-        {visible.map(event=><button className="activity" key={event.id} onClick={()=>{setOpen(false);navigate(event.route);}}>
-          <small>{event.id>seen?'● Nouveau · ':''}{formatDate(event.created_at,true)}</small>{event.title}
-        </button>)}
-        <button className="btn" onClick={()=>{setOpen(false);navigate('/messagerie');}}>Messagerie</button>
-        <button className="btn" onClick={()=>{setOpen(false);navigate('/sourcing');}}>Journal de recherche</button>
-      </div>
-    </Modal>}
-  </>;
-}
-type Session = {role:Role|null;configured:boolean;canReturn?:boolean};
+type Session = {role:Role|null;configured:boolean;canReturn?:boolean;passkeys?:boolean};
 const mark=<span className="brand-mark" aria-hidden="true">M<span>✧</span></span>;
 const currentPath=()=>location.pathname+location.search;
 function App(){
@@ -76,6 +32,8 @@ function App(){
     [login,setLogin]=useState(false),[mobile,setMobile]=useState(false),[dialog,setDialog]=useState('');
   const [demoMode,setDemoMode]=useState(new URLSearchParams(location.search).get('demo')==='1'||import.meta.env.DEV);
   const [visit,setVisit]=useState(0);
+  const [remember,setRemember]=useState(false);
+  const sidebar=useRef<HTMLElement>(null);
   const a=useAction();
   const loc=new URL(route,location.origin);
   const pathname=loc.pathname;
@@ -93,11 +51,35 @@ function App(){
   },[]);
   useEffect(()=>{
     const key=(e:KeyboardEvent)=>{
-      if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setDialog('search');}
+      if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setMobile(false);setDialog('search');}
     };
     window.addEventListener('keydown',key);
     return ()=>window.removeEventListener('keydown',key);
   },[]);
+  useEffect(()=>{
+    if(!mobile)return;
+    const opener=document.activeElement;
+    const drawer=sidebar.current;
+    const items=Array.from(drawer?.querySelectorAll('a,button')??[]) as HTMLElement[];
+    items[0]?.focus();
+    const key=(event:KeyboardEvent)=>{
+      if(event.key==='Escape'){event.preventDefault();setMobile(false);}
+      if(event.key!=='Tab')return;
+      const edge=event.shiftKey?items[0]:items.at(-1);
+      if(document.activeElement!==edge)return;
+      event.preventDefault();
+      (event.shiftKey?items.at(-1):items[0])?.focus();
+    };
+    const breakpoint=matchMedia('(max-width:780px)');
+    const closeOnDesktop=()=>{if(!breakpoint.matches)setMobile(false);};
+    breakpoint.addEventListener('change',closeOnDesktop);
+    document.addEventListener('keydown',key);
+    return ()=>{
+      breakpoint.removeEventListener('change',closeOnDesktop);
+      document.removeEventListener('keydown',key);
+      if(opener instanceof HTMLElement)opener.focus();
+    };
+  },[mobile]);
   function navigate(path:string){
     setVisit(n=>n+1);
     history.pushState(null,'',path);setRoute(path);setMobile(false);window.scrollTo(0,0);
@@ -106,26 +88,38 @@ function App(){
     if(e.metaKey||e.ctrlKey)return;
     e.preventDefault();navigate(path);
   }
+  const switchLabel=isAdmin?'Passer en Gestion':session?.canReturn?'Retour Admin':'Passer en Admin';
+  const switchRole=()=>void a.act(async()=>{
+    if(!isAdmin&&!session?.canReturn){setDialog('admin');return;}
+    await api(isAdmin?'/session/gestion':'/session/admin','POST',{});
+    await loadSession();
+    setDialog('');
+  });
   if(!session)return <div className="login-shell"><Loading/></div>;
   if(!session.role&&!isDemo)return <div className="login-shell">
     <div className="login-card panel">
-      <div className="brand">{mark}<span><strong>Maison Muezza</strong><small>SOURCING</small></span></div>
+      <div className="login-brand"><div className="brand">{mark}<span><strong>Maison Muezza</strong><small>SOURCING</small></span></div><ThemeSelect/></div>
       <h1>Connexion</h1><p className="muted">Accédez à l’espace de travail Maison Muezza.</p>
       {!session.configured&&<div className="notice">Accès serveur à configurer avant la première connexion.</div>}
       <Feedback error={a.error}/>
       <Form label="Se connecter" busy={a.busy} onSubmit={form=>void a.act(async()=>{
-        await api('/login','POST',Object.fromEntries(form));await loadSession();setLogin(false);navigate(route);
+        await api('/login','POST',{...Object.fromEntries(form),remember});await loadSession();setLogin(false);navigate(route);
       })}>
         <Select label="Espace" name="role"><option value="manager">Gestion Maison Muezza</option><option value="admin">Administration WAi Lab</option></Select>
         <Field label="Clé d’accès" name="key" type="password" required/>
+        <label className="checkbox"><input type="checkbox" checked={remember} onChange={event=>setRemember(event.target.checked)}/> Rester connecté sur cet appareil pendant 30 jours</label>
       </Form>
+      {session.passkeys&&supportsPasskeys()&&<button className="btn" disabled={a.busy} onClick={()=>void a.act(async()=>{
+        await connectPasskey(remember);await loadSession();setLogin(false);navigate(route);
+      })}>Se connecter avec une passkey</button>}
       <button className="btn quiet" onClick={()=>{setDemoMode(true);setLogin(false);navigate('/');}}>Découvrir la démonstration <ArrowRight size={16}/></button>
     </div>
     <aside className="login-image" aria-hidden="true"/>
   </div>;
   const active=nav.find(n=>n.path===pathname||n.path!=='/'&&pathname.startsWith(n.path+'/'))??nav[0];
   let page:ReactNode;
-  if(pathname.startsWith('/fournisseurs/'))page=<SupplierDetail key={pathname} id={pathname.split('/').at(-1)??''} isDemo={isDemo} navigate={navigate}/>;
+  if(pathname.startsWith('/fournisseurs/'))page=<SupplierDetail key={route} id={pathname.split('/').at(-1)??''} isDemo={isDemo} isAdmin={isAdmin}
+    initialSection={loc.searchParams.get('section')} navigate={navigate}/>;
   else switch(pathname){
     case '/sourcing':page=<Sourcing key={visit} isDemo={isDemo} isAdmin={isAdmin} navigate={navigate}/>;break;
     case '/fournisseurs':page=<Suppliers key={route} isDemo={isDemo} navigate={navigate} initialStatus={loc.searchParams.get('status')??''}/>;break;
@@ -140,7 +134,7 @@ function App(){
   }
   return <div className="app">
     {mobile&&<button className="mobile-backdrop" aria-label="Fermer la navigation" onClick={()=>setMobile(false)}/>}
-    <aside className={'sidebar '+(mobile?'visible':'')}>
+    <aside id="main-navigation" ref={sidebar} className={'sidebar '+(mobile?'visible':'')}>
       <a className="brand" href="/" onClick={e=>follow(e,'/')}>{mark}<span><strong>Maison Muezza</strong><small>SOURCING</small></span></a>
       <nav aria-label="Navigation principale">
         <p className="nav-section">ESPACE DE TRAVAIL</p>
@@ -149,22 +143,21 @@ function App(){
       </nav>
       <div className="sidebar-bottom">
         <div className="sidebar-plan"><span className="plan-icon"><ShieldCheck size={17}/></span><span><strong>Mode gratuit</strong><small>Plafonds de sécurité actifs</small></span></div>
-        <button className="sidebar-footer" onClick={()=>setDialog('help')}><CircleHelp size={15}/> À propos <span>WAi Lab</span></button>
+        <button className="sidebar-footer" onClick={()=>{setMobile(false);setDialog('help');}}><CircleHelp size={15}/> À propos <span>WAi Lab</span></button>
       </div>
     </aside>
     <div className="workspace">
       <header className="topbar">
         <div className="breadcrumbs">
-          <button className="icon-btn menu-toggle" aria-label="Ouvrir la navigation" onClick={()=>setMobile(true)}>{mobile?<X size={21}/>:<Menu size={21}/>}</button>
+          <button className="icon-btn menu-toggle" aria-label="Navigation principale" aria-controls="main-navigation" aria-expanded={mobile}
+            onClick={()=>setMobile(value=>!value)}>{mobile?<X size={21}/>:<Menu size={21}/>}</button>
           <span>Espace de travail</span><ChevronRight size={13}/><strong>{active.label}</strong>
         </div>
         <div className="top-actions">
           <button className="quick-search" onClick={()=>setDialog('search')} aria-label="Rechercher dans le CRM"><Search size={16}/><span>Rechercher</span><kbd>⌘ K</kbd></button>
-          {session.role&&<button className="btn switch-role" disabled={a.busy} onClick={()=>void a.act(async()=>{
-            if(!isAdmin&&!session.canReturn){setDialog('admin');return;}
-            await api(isAdmin?'/session/gestion':'/session/admin','POST',{});await loadSession();
-          })}>{isAdmin?'Passer en Gestion':session.canReturn?'Retour Admin':'Passer en Admin'}</button>}
-          {session.role?<Notifications key={session.role} role={session.role} navigate={navigate}/>:<button className="icon-btn bell" aria-label="Actions à suivre"  onClick={()=>setDialog('notifications')}><Bell size={18}/></button>}
+          {session.role&&<button className="btn switch-role" disabled={a.busy} onClick={switchRole}>{switchLabel}</button>}
+          <ThemeSelect/>
+          {session.role?<Notifications key={session.role} navigate={navigate}/>:<button className="icon-btn bell" aria-label="Actions à suivre"  onClick={()=>setDialog('notifications')}><Bell size={18}/></button>}
           <button className="profile" aria-label="Menu du compte" onClick={()=>setDialog('account')}><span>MM</span><ChevronDown size={13}/></button>
         </div>
       </header>
@@ -176,7 +169,7 @@ function App(){
       </main>
       <nav className="quick-nav" aria-label="Raccourcis">{nav.slice(0,3).map(({path,label,icon:Icon})=>
         <a key={path} href={path} onClick={e=>follow(e,path)} aria-current={path===active.path?'page':undefined}><Icon size={19}/>{label}</a>)}
-        <button onClick={()=>setMobile(true)}><Menu size={19}/>Plus</button>
+        <button aria-controls="main-navigation" aria-expanded={mobile} onClick={()=>setMobile(value=>!value)}><Menu size={19}/>Plus</button>
       </nav>
     </div>
     {dialog==='search'&&<GlobalSearch isDemo={isDemo} navigate={navigate} close={()=>setDialog('')}/>}
@@ -192,10 +185,15 @@ function App(){
     {dialog==='account'&&<Modal title="Compte Maison Muezza" close={()=>setDialog('')}>
       <div className="stack"><Badge>{isDemo?'Démonstration':isAdmin?'Administration WAi Lab':'Gestion Maison Muezza'}</Badge>
         <Feedback error={a.error}/>
+        {session.role&&<button className="btn account-switch" disabled={a.busy} onClick={switchRole}>{switchLabel}</button>}
+        {session.role&&!session.canReturn&&<button className="btn" onClick={()=>setDialog('access')}>Sessions et passkeys</button>}
         <button className="btn" onClick={()=>{setDialog('');if(isDemo){setLogin(true);return;}void a.act(async()=>{
           await api('/logout','POST',{});setDemoMode(false);await loadSession();
         });}}>{isDemo?<LogIn size={16}/>:<LogOut size={16}/>} {isDemo?'Se connecter':'Se déconnecter'}</button>
       </div>
+    </Modal>}
+    {dialog==='access'&&<Modal title="Sessions et passkeys" close={()=>setDialog('account')}>
+      <AccessPanel available={!!session.passkeys} onSignOut={async()=>{setDialog('');setDemoMode(false);await loadSession();}}/>
     </Modal>}
     {dialog==='notifications'&&<Modal title="Actions à suivre" close={()=>setDialog('')}>
       <div className="stack"><button className="btn" onClick={()=>{setDialog('');navigate('/messagerie');}}><Mail size={16}/> Messages à relire <ArrowRight size={14}/></button>

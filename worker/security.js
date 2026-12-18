@@ -27,7 +27,7 @@ async function signing(env) {
 }
 const cookieName=(request)=>new URL(request.url).protocol==='https:'?'__Host-muezza':'muezza-local';
 export const sessionCookie = (request,value,age) =>
-  `${cookieName(request)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}`+
+  `${cookieName(request)}=${value}; Path=/; HttpOnly; SameSite=Lax`+(age===undefined?'':`; Max-Age=${age}`)+
   (new URL(request.url).protocol==='https:'?'; Secure':'');
 
 export async function session(env,request) {
@@ -37,33 +37,51 @@ export async function session(env,request) {
     if(!await crypto.subtle.verify('HMAC',await signing(env),unb64(signature),encoder.encode(claims))) return null;
     const value=JSON.parse(decode(claims));
     if(value.exp<=Date.now()||!['admin','manager'].includes(value.role)) return null;
-    const record=await row(env,'SELECT actor FROM sessions WHERE id=? AND expires_at>?',await sha64(value.nonce),new Date().toISOString());
+    const id=await sha64(value.nonce);
+    const record=await row(env,'SELECT actor,owner_role,passkey_id FROM sessions WHERE id=? AND expires_at>?',id,new Date().toISOString());
+    if(!record||(record.owner_role&&record.owner_role!==value.role))return null;
+    if(!record.owner_role)await row(env,'UPDATE sessions SET owner_role=? WHERE id=? AND owner_role IS NULL RETURNING id',value.role,id);
     // Only the signed original admin session can switch back without a new key.
-    if(record?.actor==='manager' && value.role==='admin') return {...value,role:'manager',canReturn:true};
-    return record?.actor===value.role?value:null;
+    if(record.actor==='manager' && value.role==='admin') return {...value,role:'manager',ownerRole:value.role,passkeyId:record.passkey_id,canReturn:true};
+    return record.actor===value.role?{...value,ownerRole:value.role,passkeyId:record.passkey_id}:null;
   } catch {return null;}
 }
 
-export async function signIn(env,request,input) {
-  const role=input.role;
+export async function limitAccess(env,request,scope,limit){
+  const address=request.headers.get('CF-Connecting-IP')||'local';
+  const unit=scope+':'+await sha64(address+'|'+secret(env,'SESSION_SECRET'));
+  const hour=new Date().toISOString().slice(0,13);
+  if(!await reserve(env,unit,limit,hour))throw new AppError(429,'Limite de connexion atteinte. Réessayez à la prochaine heure.');
+}
+
+export async function checkAccessKey(env,request,role,key) {
   if(!['admin','manager'].includes(role)) throw new AppError(401,'Accès refusé');
   const pin=secret(env,role==='admin'?'ADMIN_KEY':'MANAGER_KEY');
-  const address=request.headers.get('CF-Connecting-IP')||'local';
-  const unit='login:'+await sha64(address+'|'+secret(env,'SESSION_SECRET'));
-  const hour=new Date().toISOString().slice(0,13);
-  if(!await reserve(env,unit,12,hour)) throw new AppError(429,'Limite de connexion atteinte. Réessayez à la prochaine heure.');
-  const denied=await sha(text(input.key,256)), expected=await sha(pin);
+  await limitAccess(env,request,'login',12);
+  const denied=await sha(text(key,256)), expected=await sha(pin);
   if(!crypto.subtle.timingSafeEqual && !constantEqual(new Uint8Array(denied),new Uint8Array(expected))) throw new AppError(401,'Accès refusé');
   if(crypto.subtle.timingSafeEqual&&!crypto.subtle.timingSafeEqual(denied,expected)) throw new AppError(401,'Accès refusé');
-  const exp=Date.now()+8*3600000, nonce=crypto.randomUUID();
-  await env.DB.batch([
-    q(env,'DELETE FROM sessions WHERE expires_at<=?',new Date().toISOString()),
-    q(env,'INSERT INTO sessions VALUES (?,?,?)',await sha64(nonce),role,new Date(exp).toISOString()),
-  ]);
+}
+
+export async function issueSession(env,request,role,remember=false,passkey=null){
+  const age=remember?30*86400:8*3600;
+  const exp=Date.now()+age*1000, nonce=crypto.randomUUID(), created=new Date().toISOString();
   const claims=encode(JSON.stringify({role,exp,nonce}));
   const signature=b64(await crypto.subtle.sign('HMAC',await signing(env),encoder.encode(claims)));
-  await audit(env,role,'session.login','');
-  return sessionCookie(request,claims+'.'+signature,28800);
+  const [,inserted]=await env.DB.batch([
+    q(env,'DELETE FROM sessions WHERE expires_at<=?',created),
+    q(env,`INSERT INTO sessions(id,actor,expires_at,owner_role,passkey_id,created_at,persistent)
+      SELECT ?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS (SELECT 1 FROM passkeys WHERE id=? AND role=?)`,
+    await sha64(nonce),role,new Date(exp).toISOString(),role,passkey,created,Number(remember),passkey,passkey,role),
+  ]);
+  if(!inserted.meta.changes)throw new AppError(401,'Accès révoqué.');
+  await audit(env,role,passkey?'session.passkey':'session.login','');
+  return sessionCookie(request,claims+'.'+signature,remember?age:undefined);
+}
+
+export async function signIn(env,request,input) {
+  await checkAccessKey(env,request,input.role,input.key);
+  return issueSession(env,request,input.role,input.remember===true);
 }
 
 function constantEqual(left,right) {

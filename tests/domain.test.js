@@ -30,8 +30,11 @@ test('les brouillons sont contextualisés et ne citent que les marques connues',
   assert.match(message.subject,/Nuxe/);
   assert.match(message.body,/miniatures/);
   assert.match(message.body,/stop/);
-  assert.doesNotMatch(message.body,/Caudalie|Amazon/);
-  assert.match(draft({country:'DE',category:'Déstockeur',brands:''},'Maison Muezza').body,/clearance lots/);
+  assert.match(message.body,/activité indépendante[\s\S]*parfumerie[\s\S]*international/);
+  assert.doesNotMatch(message.body,/Caudalie|Amazon|vente en live|enchères/i);
+  const international=draft({country:'DE',category:'Déstockeur',brands:''},'Maison Muezza');
+  assert.match(international.body,/independent[\s\S]*fragrance[\s\S]*international[\s\S]*clearance lots/);
+  assert.doesNotMatch(international.body,/live shopping|auction/i);
 });
 
 test('la classification distingue catalogue, refus, opposition et message incertain',()=>{
